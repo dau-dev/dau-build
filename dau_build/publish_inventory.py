@@ -70,17 +70,17 @@ class _ContractCore(BaseModel):
 class _ContractLane(BaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore")
 
-    sink: _ContractCore
+    cores: tuple[_ContractCore, ...] = Field(min_length=1)
 
 
 class _PublishedContract(BaseModel):
     """The part of a capability contract the inventory projects: each
-    lane's sink core, unit kind and opcodes. Every key read here is
-    required, so a missing or misspelled ``lanes``, ``sink``, ``core``,
-    ``unit_kind`` or ``opcodes`` fails instead of publishing an empty
-    inventory. The other contract keys (bitmaps, partition, chain, core
-    config) belong to the contract's own schema, which this public module
-    does not restate, so they are not validated here."""
+    lane's last core (its sink), unit kind and opcodes. Every key read
+    here is required, so a missing or misspelled ``lanes``, ``cores``,
+    ``core``, ``unit_kind`` or ``opcodes`` fails instead of publishing an
+    empty inventory. The other contract keys (bitmaps, core config) belong
+    to the contract's own schema, which this public module does not
+    restate, so they are not validated here."""
 
     model_config = ConfigDict(frozen=True, extra="ignore")
 
@@ -104,9 +104,10 @@ def _capabilities_from_contract(contract: Mapping[str, Any]) -> tuple[Capability
     counts: dict[tuple[str, str], int] = {}
     opcodes: dict[tuple[str, str], tuple[str, ...]] = {}
     for lane in lanes:
-        key = (lane.sink.core, lane.sink.unit_kind or "")
+        sink = lane.cores[-1]
+        key = (sink.core, sink.unit_kind or "")
         counts[key] = counts.get(key, 0) + 1
-        opcodes.setdefault(key, lane.sink.opcodes)
+        opcodes.setdefault(key, sink.opcodes)
     capabilities = []
     for (core, unit_kind), count in sorted(counts.items()):
         metadata: dict[str, Any] = {"count": count}

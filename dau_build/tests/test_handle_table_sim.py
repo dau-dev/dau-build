@@ -25,7 +25,8 @@ from dau_build.scan_composition import (
     HANDLE_FAULT_BAD_ID,
     HANDLE_FAULT_OUT_OF_BOUNDS,
     HANDLE_FAULT_STALE,
-    LaneSink,
+    CoreInstance,
+    Lane,
     ScanComposition,
     generate_scan_composition_sim_sv,
 )
@@ -51,7 +52,7 @@ def _bench_composition() -> ScanComposition:
         name="handle-table-bench",
         module_name="dau_handle_table_bench_job",
         burst_beats=16,
-        lanes=(LaneSink(module="dau_test_offset_core", config={"cfg_offset": f"64'd{_OFFSET}"}, count_port="row_count"),),
+        lanes=(Lane(cores=(CoreInstance(module="dau_test_offset_core", config={"cfg_offset": f"64'd{_OFFSET}"}),), count_port="row_count"),),
         handle_table_capacity=_CAPACITY,
     )
 
