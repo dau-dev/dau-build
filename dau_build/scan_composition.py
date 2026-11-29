@@ -41,7 +41,7 @@ __all__ = (
     "HANDLE_FAULT_STALE",
     "MAX_HANDLE_TABLE_CAPACITY",
     "CoreInstance",
-    "LaneSink",
+    "Lane",
     "RegisterLayout",
     "ScanComposition",
     "ScanCompositionError",
@@ -100,6 +100,11 @@ class CoreInstance(BaseModel):
     # upstream-first mux. The private bridge sets this from the registry; this
     # public generator cannot consult it.
     closes_out: bool = False
+    # a core that selects one lane's rows from the broadcast (a row-atomic
+    # filter, silent on success). Placed first in a lane, it is the lane's
+    # partition filter. The private bridge sets this from the registry; this
+    # public generator cannot consult it.
+    lane_partition: bool = False
 
     @field_validator("config", "params")
     @classmethod
@@ -111,29 +116,43 @@ class CoreInstance(BaseModel):
         return dict(value)
 
 
-class LaneSink(CoreInstance):
-    """One lane of the scan: an operator core (with the name of its trailing
-    status-counter port) behind an optional row-atomic partition filter and
-    an optional ordered ``chain`` of mid-lane operator stages
-    (filter -> map -> ... -> terminal core). Chain stages speak the same
-    stream+status contract but need no count port; their statuses feed the
-    lane's status mux upstream-first, so a mid-chain close-out (zero rows,
-    torn row, bad config) wins over the terminal core's.
+class Lane(BaseModel):
+    """One lane of the scan: its cores in stream order, and the name of the
+    last core's trailing status-counter port. The last core is the ``sink``;
+    a first core marked ``lane_partition`` is the lane's row-atomic
+    ``partition`` filter; the cores between them are the ``chain`` of
+    mid-lane operator stages (filter -> map -> ...). Chain stages speak the
+    same stream+status contract but need no count port; their statuses feed
+    the lane's status mux upstream-first, so a mid-chain close-out (zero
+    rows, torn row, bad config) wins over the sink's.
 
     Status contract (composer's obligation — the walker is generic and
     cannot check module semantics): exactly one success close-out per lane
     per batch. Chain stages and partition filters must be SILENT on
     success (status only when the downstream cannot see the batch end);
-    only the terminal core closes out every batch — the record writer
-    consumes exactly one producer status. A close-out-on-success stage
-    mid-chain would leave a second status pending after the writer is
-    done; registry-aware composers (dau-core ScanCompositionSpec) reject
-    that shape up front. On an error close-out the shell's
-    pipeline_error_reset resets the lane, clearing any mid-stream stage."""
+    only the sink closes out every batch — the record writer consumes
+    exactly one producer status. A close-out-on-success stage mid-chain
+    would leave a second status pending after the writer is done;
+    registry-aware composers (dau-core ScanCompositionSpec) reject that
+    shape up front. On an error close-out the shell's pipeline_error_reset
+    resets the lane, clearing any mid-stream stage."""
 
+    model_config = ConfigDict(frozen=True)
+
+    cores: tuple[CoreInstance, ...]
     count_port: str
-    partition: CoreInstance | None = None
-    chain: tuple[CoreInstance, ...] = ()
+
+    @property
+    def sink(self) -> CoreInstance:
+        return self.cores[-1]
+
+    @property
+    def partition(self) -> CoreInstance | None:
+        return self.cores[0] if len(self.cores) > 1 and self.cores[0].lane_partition else None
+
+    @property
+    def chain(self) -> tuple[CoreInstance, ...]:
+        return self.cores[1:-1] if self.partition is not None else self.cores[:-1]
 
 
 class RegisterLayout(BaseModel):
@@ -207,7 +226,7 @@ class ScanComposition(BaseModel):
 
     name: str
     module_name: str
-    lanes: tuple[LaneSink, ...]
+    lanes: tuple[Lane, ...]
     partitioner: CoreInstance | None = None
     front_unpack: CoreInstance | None = None
     front_gearbox: CoreInstance | None = None
@@ -307,6 +326,8 @@ def _validate_composition_shape(composition: ScanComposition) -> None:
     widths disagree."""
     if not composition.lanes:
         raise ScanCompositionError("a scan composition needs at least one lane")
+    if any(not lane.cores for lane in composition.lanes):
+        raise ScanCompositionError("a lane needs at least one core")
     if not 0 <= composition.handle_table_capacity <= MAX_HANDLE_TABLE_CAPACITY:
         raise ScanCompositionError(
             f"handle_table_capacity must be between 0 (no table) and {MAX_HANDLE_TABLE_CAPACITY}, got {composition.handle_table_capacity}"
@@ -325,7 +346,7 @@ def _validate_composition_shape(composition: ScanComposition) -> None:
     if composition.partitioner is not None:
         for lane in composition.lanes:
             if lane.partition is not None:
-                raise ScanCompositionError(f"lane sink {lane.module!r} carries a partition filter but the scan already has a shared partitioner")
+                raise ScanCompositionError(f"lane sink {lane.sink.module!r} carries a partition filter but the scan already has a shared partitioner")
     # Two width surfaces: DATA_WIDTH (the burst reader's DDR read/stream
     # width, the memory-bandwidth knob) and the FEED width entering the
     # fan-out (the rows/cycle framing the dispatcher accepts). A front unpacker
@@ -447,7 +468,7 @@ def _validate_composition_shape(composition: ScanComposition) -> None:
     _stray(composition.front_unpack, allowed=False)
     _stray(composition.front_gearbox, allowed=False)
     for lane in composition.lanes:
-        _stray(lane, allowed=False)
+        _stray(lane.sink, allowed=False)
         _stray(lane.partition, allowed=False)
         for index, stage in enumerate(lane.chain):
             _stray(stage, allowed=index == 0)
@@ -1110,10 +1131,10 @@ def _lane_units_sv(composition: ScanComposition, *, clk: str, writer_rst: str, s
     burst_beats = composition.burst_beats
     return "\n\n".join(
         f"""{_lane_front_sv(composition, i, clk=clk)}
-{_lane_chain_sv(composition, i, clk=clk)}    {composition.lanes[i].module}{_core_param_override_sv(composition.lanes[i])} sink_{i} (
+{_lane_chain_sv(composition, i, clk=clk)}    {composition.lanes[i].sink.module}{_core_param_override_sv(composition.lanes[i].sink)} sink_{i} (
         .clk({clk}),
         .rst(lane_rst),
-{_core_config_binds_sv(composition.lanes[i].config)}        .input_valid({_lane_sink_upstream(composition, i)}_valid_{i}),
+{_core_config_binds_sv(composition.lanes[i].sink.config)}        .input_valid({_lane_sink_upstream(composition, i)}_valid_{i}),
         .input_ready({_lane_sink_upstream(composition, i)}_ready_{i}),
         .input_data({_lane_sink_upstream(composition, i)}_data_{i}),
         .input_last({_lane_sink_upstream(composition, i)}_last_{i}),
@@ -1258,10 +1279,7 @@ def _uses_load_phase(composition: ScanComposition) -> bool:
     if composition.front_gearbox is not None:
         cores.append(composition.front_gearbox)
     for lane in composition.lanes:
-        cores.append(lane)
-        if lane.partition is not None:
-            cores.append(lane.partition)
-        cores.extend(lane.chain)
+        cores.extend(lane.cores)
     return any(value == "load_phase" for core in cores for value in core.config.values())
 
 
@@ -1750,7 +1768,7 @@ def _validate_against_sources(composition: ScanComposition, sources: Sequence[Pa
             cores.append((lane.partition, None))
         for stage in lane.chain:
             cores.append((stage, None))
-        cores.append((lane, lane.count_port))
+        cores.append((lane.sink, lane.count_port))
 
     violations: list[str] = []
     for core, count_port in cores:

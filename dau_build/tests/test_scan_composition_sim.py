@@ -12,7 +12,7 @@ from cocotb.clock import Clock
 from cocotb.triggers import RisingEdge
 from cocotb_tools.runner import get_runner
 
-from dau_build.scan_composition import LaneSink, ScanComposition, generate_scan_composition_sim_sv
+from dau_build.scan_composition import CoreInstance, Lane, ScanComposition, generate_scan_composition_sim_sv
 
 _SCAN_SIM_SV = Path(__file__).resolve().parent / "sv" / "scan_sim"
 _MASK64 = (1 << 64) - 1
@@ -28,7 +28,10 @@ def _bench_composition() -> ScanComposition:
         name="offset-bench",
         module_name="dau_offset_bench_job",
         burst_beats=16,
-        lanes=tuple(LaneSink(module="dau_test_offset_core", config={"cfg_offset": f"64'd{offset}"}, count_port="row_count") for offset in _OFFSETS),
+        lanes=tuple(
+            Lane(cores=(CoreInstance(module="dau_test_offset_core", config={"cfg_offset": f"64'd{offset}"}),), count_port="row_count")
+            for offset in _OFFSETS
+        ),
     )
 
 

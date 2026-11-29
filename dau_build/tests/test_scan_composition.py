@@ -11,7 +11,7 @@ from dau_build.scan_composition import (
     HANDLE_FAULT_STALE,
     MAX_HANDLE_TABLE_CAPACITY,
     CoreInstance,
-    LaneSink,
+    Lane,
     RegisterLayout,
     ScanComposition,
     ScanCompositionError,
@@ -32,14 +32,12 @@ def _bar_noc_composition() -> ScanComposition:
         name="bar-noc-4",
         module_name="dau_mm_bar_noc_job",
         lanes=tuple(
-            LaneSink(
-                module="dau_bar_aggregation",
-                config={"cfg_mode": "2'd0", "cfg_row_count": "64'd0"},
-                count_port="bar_count",
-                partition=CoreInstance(
-                    module="dau_pair_key_filter",
-                    config={"cfg_key_mask": "32'd3", "cfg_key_match": f"32'd{lane}"},
+            Lane(
+                cores=(
+                    CoreInstance(module="dau_pair_key_filter", config={"cfg_key_mask": "32'd3", "cfg_key_match": f"32'd{lane}"}, lane_partition=True),
+                    CoreInstance(module="dau_bar_aggregation", config={"cfg_mode": "2'd0", "cfg_row_count": "64'd0"}),
                 ),
+                count_port="bar_count",
             )
             for lane in range(4)
         ),
@@ -52,7 +50,7 @@ def _sorted_scan_composition() -> ScanComposition:
     return ScanComposition(
         name="sorted-scan",
         module_name="dau_mm_sorted_scan_job",
-        lanes=tuple(LaneSink(module="dau_bitonic_sorter", count_port="sorted_count") for _ in range(4)),
+        lanes=tuple(Lane(cores=(CoreInstance(module="dau_bitonic_sorter"),), count_port="sorted_count") for _ in range(4)),
         partitioner=CoreInstance(
             module="dau_range_partitioner",
             config={"cfg_splitters": "{32'h0000001E, 32'h00000014, 32'h0000000A}"},
@@ -184,6 +182,25 @@ def test_composition_needs_a_lane() -> None:
     # pydantic surfaces model_post_init errors as ValidationError
     with pytest.raises(ValidationError, match="at least one lane"):
         ScanComposition(name="empty", module_name="dau_empty", lanes=())
+    with pytest.raises(ValidationError, match="at least one core"):
+        ScanComposition(name="empty", module_name="dau_empty", lanes=(Lane(cores=(), count_port="row_count"),))
+
+
+def test_a_lane_reads_its_partition_chain_and_sink_from_the_core_order() -> None:
+    key_filter = CoreInstance(module="dau_pair_key_filter", lane_partition=True)
+    stage = CoreInstance(module="dau_row_map_alu")
+    sink = CoreInstance(module="dau_field_sum_aggregation")
+
+    lane = Lane(cores=(key_filter, stage, sink), count_port="agg_count")
+    assert (lane.partition, lane.chain, lane.sink) == (key_filter, (stage,), sink)
+
+    # a partition filter is the FIRST core; anywhere else it is a chain stage
+    lane = Lane(cores=(stage, key_filter, sink), count_port="agg_count")
+    assert (lane.partition, lane.chain, lane.sink) == (None, (stage, key_filter), sink)
+
+    # a lane of one core is its sink, whatever the core is
+    lane = Lane(cores=(key_filter,), count_port="row_count")
+    assert (lane.partition, lane.chain, lane.sink) == (None, (), key_filter)
 
 
 def test_shared_partitioner_excludes_lane_partitions() -> None:
@@ -192,10 +209,12 @@ def test_shared_partitioner_excludes_lane_partitions() -> None:
             name="conflict",
             module_name="dau_conflict",
             lanes=(
-                LaneSink(
-                    module="dau_core",
+                Lane(
+                    cores=(
+                        CoreInstance(module="dau_filter", lane_partition=True),
+                        CoreInstance(module="dau_core"),
+                    ),
                     count_port="row_count",
-                    partition=CoreInstance(module="dau_filter"),
                 ),
             ),
             partitioner=CoreInstance(module="dau_partitioner"),
@@ -209,17 +228,16 @@ def _chained_composition() -> ScanComposition:
         name="chained",
         module_name="dau_chained_job",
         lanes=(
-            LaneSink(
-                module="dau_terminal_core",
-                config={"cfg_mode": "2'd0"},
-                count_port="row_count",
-                partition=CoreInstance(module="dau_key_filter", config={"cfg_key_match": "32'd0"}),
-                chain=(
+            Lane(
+                cores=(
+                    CoreInstance(module="dau_key_filter", config={"cfg_key_match": "32'd0"}, lane_partition=True),
                     CoreInstance(module="dau_stage_filter", config={"cfg_op": "3'd1"}),
                     CoreInstance(module="dau_stage_map", config={"cfg_shift": "5'd15"}),
+                    CoreInstance(module="dau_terminal_core", config={"cfg_mode": "2'd0"}),
                 ),
+                count_port="row_count",
             ),
-            LaneSink(module="dau_terminal_core", count_port="row_count"),
+            Lane(cores=(CoreInstance(module="dau_terminal_core"),), count_port="row_count"),
         ),
     )
 
@@ -265,10 +283,12 @@ def test_filterless_chained_lane_muxes_chain_before_core() -> None:
         name="chained-filterless",
         module_name="dau_chained_filterless_job",
         lanes=(
-            LaneSink(
-                module="dau_terminal_core",
+            Lane(
+                cores=(
+                    CoreInstance(module="dau_stage_filter"),
+                    CoreInstance(module="dau_terminal_core"),
+                ),
                 count_port="row_count",
-                chain=(CoreInstance(module="dau_stage_filter"),),
             ),
         ),
     )
@@ -299,11 +319,12 @@ def test_param_override_emits_on_the_core_and_param_less_stays_byte_identical() 
         name="membership",
         module_name="dau_mm_membership_job",
         lanes=(
-            LaneSink(
-                module="dau_field_sum_aggregation",
-                config={"cfg_field_mask": "4'b0010"},
+            Lane(
+                cores=(
+                    CoreInstance(module="dau_key_membership_filter", params={"KEY_SPACE": 6_000_000}),
+                    CoreInstance(module="dau_field_sum_aggregation", config={"cfg_field_mask": "4'b0010"}),
+                ),
                 count_port="aggregated_count",
-                chain=(CoreInstance(module="dau_key_membership_filter", params={"KEY_SPACE": 6_000_000}),),
             ),
         ),
     )
@@ -318,11 +339,12 @@ def test_param_override_emits_on_partition_and_terminal_core_slots() -> None:
         name="param-slots",
         module_name="dau_mm_param_slots_job",
         lanes=(
-            LaneSink(
-                module="dau_terminal_core",
+            Lane(
+                cores=(
+                    CoreInstance(module="dau_key_filter", params={"KEY_SPACE": 128}, lane_partition=True),
+                    CoreInstance(module="dau_terminal_core", params={"KEY_SPACE": 2048}),
+                ),
                 count_port="row_count",
-                params={"KEY_SPACE": 2048},
-                partition=CoreInstance(module="dau_key_filter", params={"KEY_SPACE": 128}),
             ),
         ),
     )
@@ -421,7 +443,8 @@ def _wide_front_composition() -> ScanComposition:
         name="bar-noc-wide",
         module_name="dau_mm_bar_noc_wide_job",
         lanes=tuple(
-            LaneSink(module="dau_bar_aggregation", config={"cfg_mode": "2'd0", "cfg_row_count": "64'd0"}, count_port="bar_count") for _ in range(4)
+            Lane(cores=(CoreInstance(module="dau_bar_aggregation", config={"cfg_mode": "2'd0", "cfg_row_count": "64'd0"}),), count_port="bar_count")
+            for _ in range(4)
         ),
         partitioner=CoreInstance(module="dau_key_mask_dispatcher", params={"IN_WIDTH": 128}),
         front_unpack=CoreInstance(module="dau_row_unpack", config=dict(_FRONT_UNPACK_CONFIG), params={"OUT_WIDTH": 128}),
@@ -451,7 +474,8 @@ def test_wide_front_requires_a_matching_wide_fanout() -> None:
     # Constructed directly — model_copy skips model_post_init validation.
     wide_unpack = CoreInstance(module="dau_row_unpack", config=dict(_FRONT_UNPACK_CONFIG), params={"OUT_WIDTH": 128})
     plain_lanes = tuple(
-        LaneSink(module="dau_bar_aggregation", config={"cfg_mode": "2'd0", "cfg_row_count": "64'd0"}, count_port="bar_count") for _ in range(4)
+        Lane(cores=(CoreInstance(module="dau_bar_aggregation", config={"cfg_mode": "2'd0", "cfg_row_count": "64'd0"}),), count_port="bar_count")
+        for _ in range(4)
     )
     with pytest.raises(ValidationError, match="needs a shared partitioner"):
         ScanComposition(name="bad", module_name="dau_bad", lanes=plain_lanes, front_unpack=wide_unpack)
@@ -487,16 +511,15 @@ def _load_phase_composition() -> ScanComposition:
         name="membership-scan",
         module_name="dau_mm_membership_job",
         lanes=(
-            LaneSink(
-                module="dau_bar_aggregation",
-                config={"cfg_mode": "2'd0", "cfg_row_count": "64'd0"},
-                count_port="bar_count",
-                chain=(
+            Lane(
+                cores=(
                     CoreInstance(
                         module="dau_key_membership_filter",
                         config={"cfg_load": "load_phase", "cfg_mode": "1'b0", "cfg_kind": "2'd1"},
                     ),
+                    CoreInstance(module="dau_bar_aggregation", config={"cfg_mode": "2'd0", "cfg_row_count": "64'd0"}),
                 ),
+                count_port="bar_count",
             ),
         ),
     )
@@ -533,14 +556,23 @@ def test_load_phase_free_composition_stays_byte_identical() -> None:
 
 def test_load_phase_shape_rules_mirror_the_walker() -> None:
     membership = CoreInstance(module="dau_key_membership_filter", config={"cfg_load": "load_phase", "cfg_mode": "1'b0", "cfg_kind": "2'd1"})
-    plain = LaneSink(module="dau_bar_aggregation", config={"cfg_mode": "2'd0", "cfg_row_count": "64'd0"}, count_port="bar_count")
-    loaded = plain.model_copy(update={"chain": (membership,)})
+    plain = Lane(cores=(CoreInstance(module="dau_bar_aggregation", config={"cfg_mode": "2'd0", "cfg_row_count": "64'd0"}),), count_port="bar_count")
+    loaded = plain.model_copy(update={"cores": (membership, *plain.cores)})
     # the reserved symbol anywhere but chain[0].cfg_load is rejected
     with pytest.raises(ValidationError, match="only a lane's first chain stage"):
         ScanComposition(
             name="bad",
             module_name="dau_bad",
-            lanes=(plain.model_copy(update={"partition": CoreInstance(module="dau_pair_key_filter", config={"cfg_key_mask": "load_phase"})}),),
+            lanes=(
+                plain.model_copy(
+                    update={
+                        "cores": (
+                            CoreInstance(module="dau_pair_key_filter", config={"cfg_key_mask": "load_phase"}, lane_partition=True),
+                            *plain.cores,
+                        )
+                    }
+                ),
+            ),
         )
     # non-uniform lanes rejected
     with pytest.raises(ValidationError, match="EVERY lane"):
@@ -552,7 +584,14 @@ def test_load_phase_shape_rules_mirror_the_walker() -> None:
             module_name="dau_bad",
             lanes=(
                 loaded.model_copy(
-                    update={"partition": CoreInstance(module="dau_pair_key_filter", config={"cfg_key_mask": "32'd3", "cfg_key_match": "32'd0"})}
+                    update={
+                        "cores": (
+                            CoreInstance(
+                                module="dau_pair_key_filter", config={"cfg_key_mask": "32'd3", "cfg_key_match": "32'd0"}, lane_partition=True
+                            ),
+                            *loaded.cores,
+                        )
+                    }
                 ),
             ),
         )
@@ -666,7 +705,7 @@ def _front_gearbox_composition() -> ScanComposition:
     return ScanComposition(
         name="geared",
         module_name="dau_mm_geared_job",
-        lanes=tuple(LaneSink(module="dau_int32_temporal_hero", count_port="record_count") for _ in range(8)),
+        lanes=tuple(Lane(cores=(CoreInstance(module="dau_int32_temporal_hero"),), count_port="record_count") for _ in range(8)),
         partitioner=CoreInstance(module="dau_key_mask_dispatcher"),
         front_gearbox=CoreInstance(module="dau_record_gearbox"),
         data_width=512,
@@ -724,7 +763,7 @@ def test_front_gearbox_status_is_latched_and_folded_into_job_error() -> None:
 
 
 def test_front_gearbox_shape_refusals() -> None:
-    lanes = tuple(LaneSink(module="dau_int32_temporal_hero", count_port="record_count") for _ in range(8))
+    lanes = tuple(Lane(cores=(CoreInstance(module="dau_int32_temporal_hero"),), count_port="record_count") for _ in range(8))
     gearbox = CoreInstance(module="dau_record_gearbox")
     dispatcher = CoreInstance(module="dau_key_mask_dispatcher")
 
@@ -786,7 +825,7 @@ def _lane_sink_composition(config: dict[str, str]) -> ScanComposition:
     return ScanComposition(
         name="introspected",
         module_name="dau_introspected_job",
-        lanes=(LaneSink(module="lane_sink", config=config, count_port="row_count"),),
+        lanes=(Lane(cores=(CoreInstance(module="lane_sink", config=config),), count_port="row_count"),),
     )
 
 
@@ -830,7 +869,15 @@ def test_sources_validate_chain_stages(tmp_path: Path) -> None:
     source.write_text(_CONFORMING_CORE)
     chained = _lane_sink_composition({}).model_copy(
         update={
-            "lanes": (LaneSink(module="lane_sink", count_port="row_count", chain=(CoreInstance(module="lane_sink", config={"cfg_thing": "32'd1"}),)),)
+            "lanes": (
+                Lane(
+                    cores=(
+                        CoreInstance(module="lane_sink", config={"cfg_thing": "32'd1"}),
+                        CoreInstance(module="lane_sink"),
+                    ),
+                    count_port="row_count",
+                ),
+            )
         }
     )
     text = generate_scan_composition_top_sv(chained, sources=(source,), platform_id="DPV1")
@@ -841,7 +888,13 @@ def test_sources_validate_chain_stages(tmp_path: Path) -> None:
             chained.model_copy(
                 update={
                     "lanes": (
-                        LaneSink(module="lane_sink", count_port="row_count", chain=(CoreInstance(module="lane_sink", config={"cfg_typo": "32'd1"}),)),
+                        Lane(
+                            cores=(
+                                CoreInstance(module="lane_sink", config={"cfg_typo": "32'd1"}),
+                                CoreInstance(module="lane_sink"),
+                            ),
+                            count_port="row_count",
+                        ),
                     )
                 }
             ),
@@ -852,7 +905,17 @@ def test_sources_validate_chain_stages(tmp_path: Path) -> None:
     with pytest.raises(ScanCompositionError, match="dau_absent_stage.*not found"):
         generate_scan_composition_top_sv(
             chained.model_copy(
-                update={"lanes": (LaneSink(module="lane_sink", count_port="row_count", chain=(CoreInstance(module="dau_absent_stage"),)),)}
+                update={
+                    "lanes": (
+                        Lane(
+                            cores=(
+                                CoreInstance(module="dau_absent_stage"),
+                                CoreInstance(module="lane_sink"),
+                            ),
+                            count_port="row_count",
+                        ),
+                    )
+                }
             ),
             sources=(source,),
             platform_id="DPV1",
@@ -862,7 +925,7 @@ def test_sources_validate_chain_stages(tmp_path: Path) -> None:
 def test_sources_reject_a_missing_count_port(tmp_path: Path) -> None:
     source = tmp_path / "lane_sink.sv"
     source.write_text(_CONFORMING_CORE)
-    composition = _lane_sink_composition({}).model_copy(update={"lanes": (LaneSink(module="lane_sink", count_port="bar_count"),)})
+    composition = _lane_sink_composition({}).model_copy(update={"lanes": (Lane(cores=(CoreInstance(module="lane_sink"),), count_port="bar_count"),)})
     with pytest.raises(ScanCompositionError, match="missing declared count port 'bar_count'"):
         generate_scan_composition_top_sv(composition, sources=(source,), platform_id="DPV1")
 
@@ -896,7 +959,7 @@ def test_wide_data_width_splits_the_m_axi_into_wide_read_and_narrow_write() -> N
     comp = ScanComposition(
         name="wide",
         module_name="dau_mm_wide_job",
-        lanes=tuple(LaneSink(module="dau_field_sum_aggregation", count_port="agg_count") for _ in range(4)),
+        lanes=tuple(Lane(cores=(CoreInstance(module="dau_field_sum_aggregation"),), count_port="agg_count") for _ in range(4)),
         partitioner=CoreInstance(module="dau_key_mask_dispatcher", params={"IN_WIDTH": 512}),
         data_width=512,
     )
@@ -916,14 +979,13 @@ def _wide_lane_composition() -> ScanComposition:
         name="wide-lane",
         module_name="dau_mm_wide_lane_job",
         lanes=(
-            LaneSink(
-                module="dau_int32_wide_row_projection",
-                params={"SLOTS": 4},
-                count_port="record_count",
-                chain=(
+            Lane(
+                cores=(
                     CoreInstance(module="dau_wide_row_predicate_filter", params={"SLOTS": 4}),
                     CoreInstance(module="dau_int32_wide_row_transform", params={"SLOTS": 4}),
+                    CoreInstance(module="dau_int32_wide_row_projection", params={"SLOTS": 4}),
                 ),
+                count_port="record_count",
             ),
         ),
         data_width=512,
@@ -985,7 +1047,7 @@ def test_several_wide_lanes_share_the_beat_through_the_broadcast() -> None:
 
 def test_wide_lanes_take_no_lane_partition() -> None:
     lane = _wide_lane_composition().lanes[0]
-    partitioned = lane.model_copy(update={"partition": CoreInstance(module="dau_pair_key_filter")})
+    partitioned = lane.model_copy(update={"cores": (CoreInstance(module="dau_pair_key_filter", lane_partition=True), *lane.cores)})
     with pytest.raises(ValidationError, match="wide_lane.*lane partition"):
         ScanComposition(name="bad", module_name="dau_bad", lanes=(lane, partitioned), data_width=512, wide_lane=True)
 
@@ -1031,7 +1093,7 @@ def test_wide_lane_rejects_a_narrow_data_width() -> None:
         ScanComposition(
             name="bad",
             module_name="dau_bad",
-            lanes=(LaneSink(module="dau_int32_wide_row_projection", count_port="record_count"),),
+            lanes=(Lane(cores=(CoreInstance(module="dau_int32_wide_row_projection"),), count_port="record_count"),),
             data_width=64,
             wide_lane=True,
         )
@@ -1044,7 +1106,7 @@ def test_wide_data_width_needs_a_dispatcher_not_a_broadcast() -> None:
         ScanComposition(
             name="bad",
             module_name="dau_bad",
-            lanes=tuple(LaneSink(module="dau_field_sum_aggregation", count_port="agg_count") for _ in range(4)),
+            lanes=tuple(Lane(cores=(CoreInstance(module="dau_field_sum_aggregation"),), count_port="agg_count") for _ in range(4)),
             data_width=256,
         )
 
@@ -1056,7 +1118,7 @@ def test_wide_packed_reader_is_a_named_followup() -> None:
         ScanComposition(
             name="bad",
             module_name="dau_bad",
-            lanes=(LaneSink(module="dau_field_sum_aggregation", count_port="agg_count"),),
+            lanes=(Lane(cores=(CoreInstance(module="dau_field_sum_aggregation"),), count_port="agg_count"),),
             front_unpack=CoreInstance(module="dau_row_unpack", params={"OUT_WIDTH": 128}),
             partitioner=CoreInstance(module="dau_key_mask_dispatcher", params={"IN_WIDTH": 128}),
             data_width=256,
@@ -1073,14 +1135,14 @@ def test_fused_chain_drains_mid_stage_close_outs_and_latches_their_errors() -> N
         name="fused",
         module_name="dau_mm_fused_job",
         lanes=(
-            LaneSink(
-                module="dau_rolling_moments",
-                count_port="moment_count",
-                chain=(
+            Lane(
+                cores=(
                     CoreInstance(module="dau_asof_backward", closes_out=True),
                     CoreInstance(module="dau_time_bucket_key"),
                     CoreInstance(module="dau_grouped_field_aggregation", closes_out=True),
+                    CoreInstance(module="dau_rolling_moments"),
                 ),
+                count_port="moment_count",
             ),
         ),
     )
@@ -1122,10 +1184,13 @@ def test_a_chain_without_closing_stages_is_byte_identical() -> None:
         name="plain",
         module_name="dau_mm_plain_job",
         lanes=(
-            LaneSink(
-                module="dau_field_sum_aggregation",
+            Lane(
+                cores=(
+                    CoreInstance(module="dau_row_predicate_filter"),
+                    CoreInstance(module="dau_row_map_alu"),
+                    CoreInstance(module="dau_field_sum_aggregation"),
+                ),
                 count_port="aggregated_count",
-                chain=(CoreInstance(module="dau_row_predicate_filter"), CoreInstance(module="dau_row_map_alu")),
             ),
         ),
     )
@@ -1145,7 +1210,7 @@ def test_the_length_gate_follows_the_head_record_size() -> None:
             name="gate",
             module_name="dau_mm_gate_job",
             input_row_bytes=row_bytes,
-            lanes=(LaneSink(module="dau_field_sum_aggregation", count_port="aggregated_count"),),
+            lanes=(Lane(cores=(CoreInstance(module="dau_field_sum_aggregation"),), count_port="aggregated_count"),),
         )
         sv = generate_scan_composition_top_sv(composition, platform_id="DPV1")
         bits = grid.bit_length() - 1
@@ -1157,7 +1222,7 @@ def test_the_length_gate_follows_the_head_record_size() -> None:
                 name="bad",
                 module_name="m",
                 input_row_bytes=12,
-                lanes=(LaneSink(module="t", count_port="c"),),
+                lanes=(Lane(cores=(CoreInstance(module="t"),), count_port="c"),),
             ),
             platform_id="DPV1",
         )
@@ -1176,7 +1241,7 @@ def test_the_sim_harness_gates_job_length_exactly_as_the_shell_top_does() -> Non
                 module_name="dau_mm_gate_job",
                 input_row_bytes=row_bytes,
                 front_unpack=unpack,
-                lanes=(LaneSink(module="dau_field_sum_aggregation", count_port="aggregated_count"),),
+                lanes=(Lane(cores=(CoreInstance(module="dau_field_sum_aggregation"),), count_port="aggregated_count"),),
             )
             top = generate_scan_composition_top_sv(composition, platform_id="DPV1")
             sim = generate_scan_composition_sim_sv(composition)
@@ -1468,7 +1533,7 @@ def test_the_handle_table_capacity_is_planned_and_refused() -> None:
         ScanComposition(
             name="bad",
             module_name="dau_bad_job",
-            lanes=(LaneSink(module="dau_bar_aggregation", count_port="bar_count"),),
+            lanes=(Lane(cores=(CoreInstance(module="dau_bar_aggregation"),), count_port="bar_count"),),
             handle_table_capacity=-1,
         )
     with pytest.raises(ScanCompositionError, match="capacity must be between 1"):
