@@ -2291,6 +2291,16 @@ def test_spi_flash_refuses_a_board_that_does_not_boot_from_flash(tmp_path: Path)
         )
 
 
+def test_a_resolved_plan_declares_its_image_and_whether_it_powers_the_host_off() -> None:
+    from dau_build.config import resolve_plan
+
+    spi = resolve_plan("plans/spi-flash")
+    assert (spi.programs_bitstream, spi.image_role, spi.power_cycles_host) == (True, "cfgmem", True)
+    sram = resolve_plan("plans/sram-program")
+    assert (sram.programs_bitstream, sram.image_role, sram.power_cycles_host) == (True, "bitstream", False)
+    assert not resolve_plan("plans/recovery").programs_bitstream
+
+
 @pytest.mark.parametrize("task", ["tasks/stage/stage-vivado-overlay", "tasks/stage/stage-vivado-project"])
 def test_staged_manifests_record_the_register_map_the_identity_registers_implement(task: str, tmp_path: Path) -> None:
     """The register-map version is stated once, by the task config, and
