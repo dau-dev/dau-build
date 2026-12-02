@@ -8,7 +8,7 @@ from ccflow import ModelRegistry
 from ccflow.utils.hydra import ConfigLoadResult, cfg_run, load_config as base_load_config
 from omegaconf import OmegaConf
 
-__all__ = ("compose_config", "load_config", "request_config", "resolve_platform", "run_request_config")
+__all__ = ("compose_config", "load_config", "request_config", "resolve_plan", "resolve_platform", "run_request_config")
 
 
 def resolve_platform(name: str, *, config_dir: str | None = None, version_base: str | None = None):
@@ -23,6 +23,17 @@ def resolve_platform(name: str, *, config_dir: str | None = None, version_base: 
     if "platform" not in result.cfg or result.cfg.platform is None:
         raise KeyError(f"unknown platform {name!r}")
     return instantiate(result.cfg.platform)
+
+
+def resolve_plan(name: str, *, config_dir: str | None = None, version_base: str | None = None):
+    """Resolve a plan from the ``plan`` hydra config group to its
+    ``dau_build.hardware_plan.HardwarePlan``: ``resolve_plan("plans/spi-flash")``
+    returns the plan ``plan=plans/spi-flash`` runs, so a caller can read what
+    the plan declares (the image it loads, whether it powers the host off)
+    before running it."""
+    from hydra.utils import instantiate
+
+    return instantiate(_load_base_config((f"plan={name}",), config_dir=config_dir, version_base=version_base).cfg.plan)
 
 
 def load_config(

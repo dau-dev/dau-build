@@ -1000,6 +1000,9 @@ class HardwarePlan(BaseModel):
     # which manifest artifact a programming plan loads: the bitstream, or the
     # cfgmem image an SPI-boot board's flash is written with
     image_role: ClassVar[str] = "bitstream"
+    # the plan ends by powering the host off to bring the image up, so nothing
+    # can check the device until the host is back
+    power_cycles_host: ClassVar[bool] = False
 
     name: str
 
@@ -1131,6 +1134,7 @@ def spi_flash_plan(config: HardwareToolchainConfig, *, deadman_timeout_s: int = 
 class SpiFlashPlan(HardwarePlan):
     programs_bitstream = True
     image_role = "cfgmem"
+    power_cycles_host = True
 
     name: str = "spi-flash"
     deadman_timeout_s: int = 1200
