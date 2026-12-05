@@ -14,7 +14,7 @@ from dau_build.sort_job import SORT_FAULT_MEMORY, SortJob, SortRegisterLayout, g
 
 
 def _job(**overrides) -> SortJob:
-    return SortJob(**{"name": "sort", "module_name": "dau_mm_sort_job", "run_rows": 4096, "fan_in": 64, **overrides})
+    return SortJob.model_validate({"name": "sort", "module_name": "dau_mm_sort_job", "run_rows": 4096, "fan_in": 64, **overrides})
 
 
 def test_the_engine_owns_both_masters_at_the_feed_width() -> None:
