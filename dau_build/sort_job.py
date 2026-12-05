@@ -14,7 +14,7 @@ region registers, writes the table's length in bytes to ``INPUT_LENGTH`` and
 starts the job. The top resolves the three in turn and starts the engine only
 when all three answer; a refused handle refuses the job before a beat is
 read. When the job is done ``SORT_RESULT`` says which region holds the sorted
-rows and how many passes it took.
+rows and how many passes it took, or which of the three handles was refused.
 
 Like :mod:`dau_build.scan_composition` this is data in, text out: the caller
 describes the job as a :class:`SortJob` and supplies the engine's HDL to the
@@ -73,7 +73,8 @@ class SortRegisterLayout(BaseModel):
     region_b_handle_id: int = 0x808
     region_b_handle_generation: int = 0x80C
     # read only: bit 0 says region B holds the result (region A otherwise),
-    # bits [15:8] the passes the job took
+    # bits [15:8] the passes the job took, bits [17:16] the handle a refused
+    # job stopped on (0 the table, 1 region A, 2 region B)
     result: int = 0x810
     # read only: the rows of a run after the first pass, and the runs merged
     # at a time
@@ -210,7 +211,7 @@ def generate_sort_job_top_sv(job: SortJob, *, generated_by: str = _DEFAULT_GENER
                     ADDR_SORT_REGION_A_HANDLE_GENERATION: s_axi_rdata <= region_a_handle_generation;
                     ADDR_SORT_REGION_B_HANDLE_ID: s_axi_rdata <= region_b_handle_id;
                     ADDR_SORT_REGION_B_HANDLE_GENERATION: s_axi_rdata <= region_b_handle_generation;
-                    ADDR_SORT_RESULT: s_axi_rdata <= {{16'd0, engine_passes, 7'd0, result_in_region_b}};
+                    ADDR_SORT_RESULT: s_axi_rdata <= {{14'd0, resolve_step, engine_passes, 7'd0, result_in_region_b}};
                     ADDR_SORT_RUN_ROWS: s_axi_rdata <= 32'd{job.run_rows};
                     ADDR_SORT_FAN_IN: s_axi_rdata <= 32'd{job.fan_in};
 """,

@@ -73,6 +73,11 @@ def test_a_refused_handle_never_starts_the_engine() -> None:
     # a region is checked for the rows rounded up to a beat, the table for the rows
     assert "wire [31:0] region_length_bytes = (input_length_bytes + 32'd63) & ~32'd63;" in top
     assert f"job_error_code = 8'h{SORT_FAULT_MEMORY:02X};" in top
+    # a refusal leaves the step it stopped on where the host can read it:
+    # only a new job moves it
+    assert "ADDR_SORT_RESULT: s_axi_rdata <= {14'd0, resolve_step, engine_passes, 7'd0, result_in_region_b};" in top
+    refusal = resolved[resolved.index("if (handle_resolve_fault) begin") : resolved.index("end else if (resolve_step == RESOLVE_TABLE)")]
+    assert "resolve_step" not in refusal
 
 
 def test_a_64_bit_master_gets_the_high_half_of_a_handles_base() -> None:
