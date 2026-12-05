@@ -560,14 +560,15 @@ def _m_axi_read_ports_sv(*, iface: str, prefix: str, addr_width: int, data_width
     output wire {prefix}rready"""
 
 
-def _m_axi_write_ports_sv(*, iface: str, prefix: str, addr_width: int, burst_beats: int, declare_iface: bool) -> str:
-    """The AW/W/B write-channel ports of one AXI4 memory master (the record
-    writers are always 64-bit — records are 64-bit words). ``declare_iface``
-    emits the XIL_INTERFACENAME parameter on AWADDR — set only when this is a
-    distinct interface (the split ``M_AXI_W``), not the shared ``M_AXI`` whose
-    read block already declared it."""
+def _m_axi_write_ports_sv(*, iface: str, prefix: str, addr_width: int, burst_beats: int, declare_iface: bool, data_width: int = 64) -> str:
+    """The AW/W/B write-channel ports of one AXI4 memory master. The record
+    writers are 64-bit (records are 64-bit words), which is the default
+    ``data_width``; a sort job writes rows at its feed width.
+    ``declare_iface`` emits the XIL_INTERFACENAME parameter on AWADDR — set
+    only when this is a distinct interface (the split ``M_AXI_W``), not the
+    shared ``M_AXI`` whose read block already declared it."""
     param = (
-        f'\n    (* X_INTERFACE_PARAMETER = "XIL_INTERFACENAME {iface}, PROTOCOL AXI4, DATA_WIDTH 64, ADDR_WIDTH {addr_width}, HAS_BURST 1, HAS_LOCK 0, HAS_PROT 0, HAS_CACHE 0, HAS_QOS 0, HAS_REGION 0, HAS_WSTRB 1, HAS_BRESP 1, HAS_RRESP 1, MAX_BURST_LENGTH {burst_beats}, SUPPORTS_NARROW_BURST 0" *)'
+        f'\n    (* X_INTERFACE_PARAMETER = "XIL_INTERFACENAME {iface}, PROTOCOL AXI4, DATA_WIDTH {data_width}, ADDR_WIDTH {addr_width}, HAS_BURST 1, HAS_LOCK 0, HAS_PROT 0, HAS_CACHE 0, HAS_QOS 0, HAS_REGION 0, HAS_WSTRB 1, HAS_BRESP 1, HAS_RRESP 1, MAX_BURST_LENGTH {burst_beats}, SUPPORTS_NARROW_BURST 0" *)'
         if declare_iface
         else ""
     )
@@ -584,9 +585,9 @@ def _m_axi_write_ports_sv(*, iface: str, prefix: str, addr_width: int, burst_bea
     (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 {iface} AWREADY" *)
     input wire {prefix}awready,
     (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 {iface} WDATA" *)
-    output wire [63:0] {prefix}wdata,
+    output wire [{data_width - 1}:0] {prefix}wdata,
     (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 {iface} WSTRB" *)
-    output wire [7:0] {prefix}wstrb,
+    output wire [{data_width // 8 - 1}:0] {prefix}wstrb,
     (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 {iface} WLAST" *)
     output wire {prefix}wlast,
     (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 {iface} WVALID" *)
