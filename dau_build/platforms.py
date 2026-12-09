@@ -423,6 +423,13 @@ class PlatformDefinition(BaseModel):
     # Anything that needs the actual frequency (pricing against measured
     # resource points, rate models) must ask effective_job_clock_mhz().
     job_clock_mhz: int | None = None
+    # the implementation strategies a shell build of this board tries, in
+    # order, until one closes timing (Vivado strategy names). A board whose
+    # worst path sits in fixed vendor logic closes with one placement and
+    # misses with the next for the same design, so which strategy to use is
+    # found by trying, and the order is the board's. Empty keeps the tool's
+    # default and builds once.
+    impl_strategies: tuple[str, ...] = ()
     # the board's measured design-point tuning; None prices every design
     # untuned and says so (see PlatformCalibration)
     calibration: PlatformCalibration | None = None

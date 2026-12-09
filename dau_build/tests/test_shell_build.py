@@ -190,8 +190,9 @@ def test_task_reachable_from_config_tree() -> None:
 def test_task_execute_records_a_timing_miss_and_refuses(tmp_path: Path) -> None:
     """A build that routed but missed timing leaves a bitstream nobody should
     flash. The task records the manifest as timing-failed (the design cache
-    and the hardware plans read it) and still fails."""
-    from dau_build.build_steps import BuildStepError
+    and the hardware plans read it) and still fails, with the error a caller
+    holding another implementation strategy catches."""
+    from dau_build.build_steps import BuildTimingError
 
     output_root = tmp_path / "shell"
     output_root.mkdir()
@@ -200,7 +201,7 @@ def test_task_execute_records_a_timing_miss_and_refuses(tmp_path: Path) -> None:
     vivado.write_text("#!/bin/sh\ntouch dau_mm_job.bit\necho 'DAU_MM_JOB_BUILD_TIMING_FAILED wns=-0.525'\nexit 1\n")
     vivado.chmod(vivado.stat().st_mode | stat.S_IXUSR)
 
-    with pytest.raises(BuildStepError, match="timing-failed") as exc_info:
+    with pytest.raises(BuildTimingError, match="timing-failed") as exc_info:
         BuildShellProjectTask(output_root=output_root, vivado=str(vivado), manifest_name="dpv1-test", execute=True)(None)
 
     manifest = load_artifact_manifest(output_root / SHELL_BUILD_MANIFEST_NAME)
@@ -210,7 +211,7 @@ def test_task_execute_records_a_timing_miss_and_refuses(tmp_path: Path) -> None:
 
 
 def test_task_execute_refuses_a_failed_build_with_no_manifest(tmp_path: Path) -> None:
-    from dau_build.build_steps import BuildStepError
+    from dau_build.build_steps import BuildStepError, BuildTimingError
 
     output_root = tmp_path / "shell"
     output_root.mkdir()
@@ -219,8 +220,9 @@ def test_task_execute_refuses_a_failed_build_with_no_manifest(tmp_path: Path) ->
     vivado.write_text("#!/bin/sh\necho 'DAU_MM_JOB_BUILD_FAILED synthesis'\nexit 1\n")
     vivado.chmod(vivado.stat().st_mode | stat.S_IXUSR)
 
-    with pytest.raises(BuildStepError, match="synthesis"):
+    with pytest.raises(BuildStepError, match="synthesis") as exc_info:
         BuildShellProjectTask(output_root=output_root, vivado=str(vivado), execute=True)(None)
+    assert not isinstance(exc_info.value, BuildTimingError), "another strategy does not fix a failed synthesis"
     assert not (output_root / SHELL_BUILD_MANIFEST_NAME).exists()
 
 
