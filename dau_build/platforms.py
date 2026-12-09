@@ -423,6 +423,12 @@ class PlatformDefinition(BaseModel):
     # Anything that needs the actual frequency (pricing against measured
     # resource points, rate models) must ask effective_job_clock_mhz().
     job_clock_mhz: int | None = None
+    # the job clocks a shell build of this board may run at, fastest first.
+    # A build takes the fastest one at which each of its design's cores
+    # holds a measurement that met timing, and steps down to the next when
+    # no implementation strategy closes. Empty builds at
+    # effective_job_clock_mhz() and nowhere else.
+    job_clock_tiers_mhz: tuple[int, ...] = ()
     # the implementation strategies a shell build of this board tries, in
     # order, until one closes timing (Vivado strategy names). A board whose
     # worst path sits in fixed vendor logic closes with one placement and
@@ -504,6 +510,13 @@ class PlatformDefinition(BaseModel):
     def _valid_job_clock(cls, value: int | None) -> int | None:
         if value is not None and value <= 0:
             raise ValueError("job_clock_mhz must be positive when set")
+        return value
+
+    @field_validator("job_clock_tiers_mhz")
+    @classmethod
+    def _valid_job_clock_tiers(cls, value: tuple[int, ...]) -> tuple[int, ...]:
+        if any(clock <= 0 for clock in value) or list(value) != sorted(set(value), reverse=True):
+            raise ValueError(f"job_clock_tiers_mhz must be positive and strictly descending, got {value!r}")
         return value
 
 
