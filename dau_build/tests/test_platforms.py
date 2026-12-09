@@ -164,6 +164,18 @@ def test_width_tiers_are_required_board_config() -> None:
     assert probe_platform().width_tiers == (64, 128, 256)
 
 
+def test_a_platform_lists_the_implementation_strategies_its_builds_try() -> None:
+    """Empty by default (the tool's default, one build); a board whose worst
+    path sits in vendor logic lists the strategies to try in its order."""
+    platform = probe_platform()
+    assert platform.impl_strategies == ()
+    ordered = platform.model_copy(update={"impl_strategies": ("Performance_ExplorePostRoutePhysOpt", "Performance_WLBlockPlacement")})
+    assert PlatformDefinition.model_validate(ordered.model_dump()).impl_strategies == (
+        "Performance_ExplorePostRoutePhysOpt",
+        "Performance_WLBlockPlacement",
+    )
+
+
 def test_width_tiers_validation() -> None:
     with pytest.raises(ValidationError, match="at least one tier"):
         _probe_with(width_tiers=())

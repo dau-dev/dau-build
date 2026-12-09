@@ -46,6 +46,12 @@ class BuildStepError(ValueError):
     pass
 
 
+class BuildTimingError(BuildStepError):
+    """A shell build that produced a bitstream and missed timing. A caller
+    with another implementation strategy to try catches this one; every
+    other failure is not something a different strategy changes."""
+
+
 class BuildStepResult(ResultBase):
     step: str
     message: str
@@ -484,7 +490,7 @@ class BuildShellProjectTask(BuildCallableModel):
             metadata={**self.metadata, **status.model_dump(exclude_none=True)},
         )
         if status.build_status != "built":
-            raise BuildStepError(describe_failure(status, self.output_root / "console.log") + f"; recorded in {manifest_path}")
+            raise BuildTimingError(describe_failure(status, self.output_root / "console.log") + f"; recorded in {manifest_path}")
         return BuildStepResult(
             step="build-shell-project",
             message=(
