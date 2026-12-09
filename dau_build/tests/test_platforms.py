@@ -166,15 +166,18 @@ def test_width_tiers_are_required_board_config() -> None:
 
 def test_a_platform_lists_the_job_clocks_its_builds_may_run_at() -> None:
     """Empty by default (one clock, the platform's own); a board lists them
-    fastest first, and an order a build could not step down through is
-    refused."""
+    fastest first. An order a build could not step down through is refused,
+    and so is a declared clock that is not in the list."""
     platform = probe_platform()
     assert platform.job_clock_tiers_mhz == ()
-    tiered = PlatformDefinition.model_validate({**platform.model_dump(), "job_clock_tiers_mhz": (150, 125)})
+    tiered = PlatformDefinition.model_validate({**platform.model_dump(), "job_clock_mhz": 125, "job_clock_tiers_mhz": (150, 125)})
     assert tiered.job_clock_tiers_mhz == (150, 125)
     for refused in ((125, 150), (150, 150), (150, 0)):
         with pytest.raises(ValueError, match="strictly descending"):
-            PlatformDefinition.model_validate({**platform.model_dump(), "job_clock_tiers_mhz": refused})
+            PlatformDefinition.model_validate({**platform.model_dump(), "job_clock_mhz": 150, "job_clock_tiers_mhz": refused})
+    for clock in (100, None):
+        with pytest.raises(ValueError, match="not one of job_clock_tiers_mhz"):
+            PlatformDefinition.model_validate({**platform.model_dump(), "job_clock_mhz": clock, "job_clock_tiers_mhz": (150, 125)})
 
 
 def test_a_platform_lists_the_implementation_strategies_its_builds_try() -> None:

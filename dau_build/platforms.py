@@ -427,7 +427,8 @@ class PlatformDefinition(BaseModel):
     # A build takes the fastest one at which each of its design's cores
     # holds a measurement that met timing, and steps down to the next when
     # no implementation strategy closes. Empty builds at
-    # effective_job_clock_mhz() and nowhere else.
+    # effective_job_clock_mhz() and nowhere else. A job_clock_mhz outside a
+    # non-empty list is refused: a build would never run at it.
     job_clock_tiers_mhz: tuple[int, ...] = ()
     # the implementation strategies a shell build of this board tries, in
     # order, until one closes timing (Vivado strategy names). A board whose
@@ -452,6 +453,12 @@ class PlatformDefinition(BaseModel):
                 raise ValueError(f"active_memory_tier {self.active_memory_tier!r} names no declared tier")
             if tier.access != "shared":
                 raise ValueError(f"active_memory_tier {self.active_memory_tier!r} is owned, not shared")
+        return self
+
+    @model_validator(mode="after")
+    def _job_clock_is_a_tier(self) -> PlatformDefinition:
+        if self.job_clock_tiers_mhz and self.job_clock_mhz not in self.job_clock_tiers_mhz:
+            raise ValueError(f"job_clock_mhz {self.job_clock_mhz} is not one of job_clock_tiers_mhz {list(self.job_clock_tiers_mhz)}")
         return self
 
     @property
