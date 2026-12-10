@@ -24,6 +24,7 @@ composition without one emits byte-identically to before the table existed.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType
@@ -105,13 +106,20 @@ class CoreInstance(BaseModel):
     # partition filter. The private bridge sets this from the registry; this
     # public generator cannot consult it.
     lane_partition: bool = False
+    # THE CONFIG PORTS A HOST WRITES AT RUN TIME, each by the window offset
+    # of its register (the low word; a port wider than 32 bits takes the
+    # words after it). The port's ``config`` value, a sized literal, is what
+    # the register resets to, so a design nobody writes to behaves as its
+    # literals say. A port left out stays bound to its literal. The private
+    # bridge assigns the offsets; this public generator only places them.
+    config_registers: Mapping[str, int] = Field(default_factory=lambda: MappingProxyType({}))
 
-    @field_validator("config", "params")
+    @field_validator("config", "params", "config_registers")
     @classmethod
     def _read_only(cls, value: Mapping) -> Mapping:
         return MappingProxyType(dict(value))
 
-    @field_serializer("config", "params")
+    @field_serializer("config", "params", "config_registers")
     def _serialize_map(self, value: Mapping) -> dict:
         return dict(value)
 
@@ -168,6 +176,9 @@ class RegisterLayout(BaseModel):
     last_error: int = 0x02C
     job_control: int = 0x050
     load_phase: int = 0x084
+    # one bit per lane, emitted only by a composition that declares
+    # ``lane_enable``; it sits in the free words after LOAD_PHASE
+    lane_enable: int = 0x088
     job_status: int = 0x054
     input_address_low: int = 0x058
     input_address_high: int = 0x05C
@@ -274,6 +285,13 @@ class ScanComposition(BaseModel):
     # PLANNED number (design principle 1: capacity is refused, not discovered)
     # -- a job naming a slot the table does not have is a fault, not a resize.
     handle_table_capacity: int = 0
+    # THE LANE ENABLE, opt-in. With it the top carries a register holding one
+    # bit per lane, reset to every lane on. A lane whose bit is clear takes
+    # no rows from the broadcast, starts no writer, counts as done and has
+    # its error masked, so one design can hold lanes for several queries and
+    # a job runs only the lanes its query uses. A host writes it between
+    # jobs, like the job's other registers.
+    lane_enable: bool = False
     registers: RegisterLayout = RegisterLayout()
 
     def model_post_init(self, _context) -> None:
@@ -447,6 +465,14 @@ def _validate_composition_shape(composition: ScanComposition) -> None:
             "widen data_width (quad rows) or compose a front_unpack with OUT_WIDTH=128 to drive a wide fan-out"
         )
 
+    _validate_config_registers(composition)
+    if composition.lane_enable and len(composition.lanes) > 32:
+        raise ScanCompositionError(f"the lane enable is one 32-bit register; {len(composition.lanes)} lanes do not fit it")
+    if composition.lane_enable and composition.partitioner is not None:
+        raise ScanCompositionError(
+            "a shared partitioner routes each row to one lane, so a disabled lane would drop its rows; lane_enable needs the broadcast"
+        )
+
     # two-phase load shape (the walker mirror of the registry-aware dau-core
     # rules — structural only, the walker carries no registry): the reserved
     # load_phase binding is legal ONLY on cfg_load at a lane's first chain
@@ -488,6 +514,109 @@ def _validate_composition_shape(composition: ScanComposition) -> None:
                 raise ScanCompositionError(
                     f"a two-phase composition cannot use per-lane partition filters: {lane.partition.module!r} would filter the LOAD image"
                 )
+
+
+_SIZED_LITERAL = re.compile(r"(\d+)'[bdh][0-9a-fA-F_]+")
+# the debug words the top decodes at the end of its window
+_DEBUG_REGISTER_BASE = 0xFC0
+
+
+def _config_register_instances(composition: ScanComposition) -> list[tuple[str, CoreInstance]]:
+    """Every core that may carry config registers, under the name its
+    instance has in the top: the front unpack and each lane's cores."""
+    instances: list[tuple[str, CoreInstance]] = []
+    if composition.front_unpack is not None:
+        instances.append(("front_unpack", composition.front_unpack))
+    for i, lane in enumerate(composition.lanes):
+        if lane.partition is not None:
+            instances.append((f"partition_{i}", lane.partition))
+        instances.extend((f"chain_{i}_{j}", stage) for j, stage in enumerate(lane.chain))
+        instances.append((f"sink_{i}", lane.sink))
+    return instances
+
+
+def _config_registers(composition: ScanComposition) -> list[tuple[str, int, str, int]]:
+    """(signal, width, reset literal, window offset) of each config
+    register, in instance order."""
+    registers = []
+    for instance, core in _config_register_instances(composition):
+        for port, offset in core.config_registers.items():
+            literal = core.config[port]
+            registers.append((f"{instance}_{port}", int(_SIZED_LITERAL.fullmatch(literal)[1]), literal, offset))
+    return registers
+
+
+def _validate_config_registers(composition: ScanComposition) -> None:
+    for core in (composition.partitioner, composition.front_gearbox):
+        if core is not None and core.config_registers:
+            raise ScanCompositionError(f"core {core.module!r} takes no config registers: only the front unpack and lane cores do")
+    floor = composition.registers.lane_register(len(composition.lanes), 0)
+    taken: dict[int, str] = {}
+    for instance, core in _config_register_instances(composition):
+        for port, offset in core.config_registers.items():
+            literal = core.config.get(port)
+            if literal is None:
+                raise ScanCompositionError(f"{instance}: config register {port!r} names no config port of {core.module!r}")
+            match = _SIZED_LITERAL.fullmatch(literal)
+            if match is None:
+                raise ScanCompositionError(
+                    f"{instance}: {port!r} is bound to {literal!r}; a config register resets to a sized literal such as 32'd8766"
+                )
+            words = (int(match[1]) + 31) // 32
+            if offset % 4 or offset < floor or offset + 4 * words > _DEBUG_REGISTER_BASE:
+                raise ScanCompositionError(
+                    f"{instance}: {port!r} at {offset:#x} must be word-aligned between the lane block's end ({floor:#x}) and {_DEBUG_REGISTER_BASE:#x}"
+                )
+            for word in range(offset, offset + 4 * words, 4):
+                if word in taken:
+                    raise ScanCompositionError(f"{instance}: {port!r} and {taken[word]} both decode {word:#x}")
+                taken[word] = f"{instance} {port!r}"
+
+
+def _config_register_decls_sv(composition: ScanComposition) -> str:
+    return "".join(f"    reg [{width - 1}:0] {signal};\n" for signal, width, _literal, _offset in _config_registers(composition))
+
+
+def _config_register_reset_sv(composition: ScanComposition) -> str:
+    return "".join(f"            {signal} <= {literal};\n" for signal, _width, literal, _offset in _config_registers(composition))
+
+
+def _config_register_words(composition: ScanComposition) -> list[tuple[int, str, int]]:
+    """(window offset, the register slice that word holds, the slice's
+    width) of every word."""
+    words = []
+    for signal, width, _literal, offset in _config_registers(composition):
+        for low in range(0, width, 32):
+            high = min(width, low + 32) - 1
+            words.append((offset + low // 8, f"{signal}[{high}:{low}]", high - low + 1))
+    return words
+
+
+def _config_register_write_cases_sv(composition: ScanComposition) -> str:
+    return "".join(
+        f"                    12'h{offset:03X}: {slice_} <= s_axi_wdata[{bits - 1}:0];\n"
+        for offset, slice_, bits in _config_register_words(composition)
+    )
+
+
+def _config_register_read_cases_sv(composition: ScanComposition) -> str:
+    # leading newline, so a composition without registers leaves the read
+    # block as it was
+    return "".join(
+        f"\n                    12'h{offset:03X}: s_axi_rdata <= {_zero_extended(slice_, bits)};"
+        for offset, slice_, bits in _config_register_words(composition)
+    )
+
+
+def _zero_extended(signal: str, bits: int) -> str:
+    """``signal`` (``bits`` wide, at most 32) as 32 bits of read data."""
+    return signal if bits == 32 else f"{{{32 - bits}'d0, {signal}}}"
+
+
+def _lane_on(composition: ScanComposition, i: int) -> str | None:
+    """The signal that says lane ``i`` runs this job, when the composition
+    carries a lane enable."""
+    return f"lane_enable[{i}]" if composition.lane_enable else None
 
 
 _DEFAULT_GENERATED_BY = "dau_build.scan_composition.generate_scan_composition_top_sv"
@@ -733,9 +862,10 @@ def _axi_lite_register_process_sv(
     end"""
 
 
-def _core_config_binds_sv(config) -> str:
-    """Config-port bindings for a core instance."""
-    return "".join(f"        .{port}({value}),\n" for port, value in config.items())
+def _core_config_binds_sv(core: CoreInstance, instance: str = "") -> str:
+    """Config-port bindings for a core instance: a port with a config
+    register binds to that register, the rest to their literals."""
+    return "".join(f"        .{port}({f'{instance}_{port}' if port in core.config_registers else value}),\n" for port, value in core.config.items())
 
 
 def _core_param_override_sv(core: CoreInstance) -> str:
@@ -775,10 +905,14 @@ def _lane_front_sv(composition: ScanComposition, i: int, *, clk: str = "s_axi_ac
     stream, tap the broadcast directly (filterless lane), or instantiate the
     lane's partition filter off the broadcast."""
     lane = composition.lanes[i]
+    # a disabled lane takes nothing and holds nothing back: its tap reads
+    # ready, so the lanes that run are not stalled by it
+    lane_on = _lane_on(composition, i)
+    on, off = (f" && {lane_on}", f" || !{lane_on}") if lane_on else ("", "")
     if composition.wide_lane and len(composition.lanes) == 1:
         _, src = _wide_lane_source(composition)
-        return f"""    assign filt_out_valid_{i} = {src}_valid;
-    assign {src}_ready = filt_out_ready_{i};
+        return f"""    assign filt_out_valid_{i} = {src}_valid{on};
+    assign {src}_ready = filt_out_ready_{i}{off};
     assign filt_out_data_{i} = {src}_data;
     assign filt_out_last_{i} = {src}_last;
     assign filt_status_valid_{i} = 1'b0;
@@ -797,19 +931,27 @@ def _lane_front_sv(composition: ScanComposition, i: int, *, clk: str = "s_axi_ac
     assign part_status_ready[{i}] = filt_status_ready_{i};
 """
     if lane.partition is None:
-        return f"""    assign filt_out_valid_{i} = bcast_valid[{i}];
-    assign bcast_ready[{i}] = filt_out_ready_{i};
+        return f"""    assign filt_out_valid_{i} = bcast_valid[{i}]{on};
+    assign bcast_ready[{i}] = filt_out_ready_{i}{off};
     assign filt_out_data_{i} = bcast_data;
     assign filt_out_last_{i} = bcast_last;
     assign filt_status_valid_{i} = 1'b0;
     assign filt_status_error_{i} = 1'b0;
     assign filt_status_error_code_{i} = 8'd0;
 """
-    return f"""    {lane.partition.module}{_core_param_override_sv(lane.partition)} partition_{i} (
+    gate = (
+        f"""    wire partition_ready_{i};
+    assign bcast_ready[{i}] = partition_ready_{i}{off};
+"""
+        if lane_on
+        else ""
+    )
+    partition_ready = f"partition_ready_{i}" if lane_on else f"bcast_ready[{i}]"
+    return f"""{gate}    {lane.partition.module}{_core_param_override_sv(lane.partition)} partition_{i} (
         .clk({clk}),
         .rst(lane_rst),
-{_core_config_binds_sv(lane.partition.config)}        .input_valid(bcast_valid[{i}]),
-        .input_ready(bcast_ready[{i}]),
+{_core_config_binds_sv(lane.partition, f"partition_{i}")}        .input_valid(bcast_valid[{i}]{on}),
+        .input_ready({partition_ready}),
         .input_data(bcast_data),
         .input_last(bcast_last),
         .output_valid(filt_out_valid_{i}),
@@ -1099,7 +1241,7 @@ def _lane_chain_sv(composition: ScanComposition, i: int, *, clk: str) -> str:
             f"""    {stage.module}{_core_param_override_sv(stage)} chain_{i}_{j} (
         .clk({clk}),
         .rst(lane_rst),
-{_core_config_binds_sv(stage.config)}        .input_valid({upstream}_valid_{i}),
+{_core_config_binds_sv(stage, f"chain_{i}_{j}")}        .input_valid({upstream}_valid_{i}),
         .input_ready({upstream}_ready_{i}),
         .input_data({upstream}_data_{i}),
         .input_last({upstream}_last_{i}),
@@ -1135,7 +1277,7 @@ def _lane_units_sv(composition: ScanComposition, *, clk: str, writer_rst: str, s
 {_lane_chain_sv(composition, i, clk=clk)}    {composition.lanes[i].sink.module}{_core_param_override_sv(composition.lanes[i].sink)} sink_{i} (
         .clk({clk}),
         .rst(lane_rst),
-{_core_config_binds_sv(composition.lanes[i].sink.config)}        .input_valid({_lane_sink_upstream(composition, i)}_valid_{i}),
+{_core_config_binds_sv(composition.lanes[i].sink, f"sink_{i}")}        .input_valid({_lane_sink_upstream(composition, i)}_valid_{i}),
         .input_ready({_lane_sink_upstream(composition, i)}_ready_{i}),
         .input_data({_lane_sink_upstream(composition, i)}_data_{i}),
         .input_last({_lane_sink_upstream(composition, i)}_last_{i}),
@@ -1157,7 +1299,7 @@ def _lane_units_sv(composition: ScanComposition, *, clk: str, writer_rst: str, s
     ) writer_{i} (
         .clk({clk}),
         .rst({writer_rst}),
-        .start(unit_start),
+        .start(unit_start{f" && {_lane_on(composition, i)}" if composition.lane_enable else ""}),
         .output_address(lane_output_address_{i}),
         .busy(writer_busy_{i}),
         .done(writer_done_{i}),
@@ -1220,7 +1362,7 @@ def _fanout_sv(composition: ScanComposition, *, clk: str, stream_prefix: str = "
     ) partitioner (
         .clk({clk}),
         .rst(lane_rst),
-{_core_config_binds_sv(composition.partitioner.config)}        .input_valid({stream_prefix}_valid),
+{_core_config_binds_sv(composition.partitioner)}        .input_valid({stream_prefix}_valid),
         .input_ready({stream_prefix}_ready),
         .input_data({stream_prefix}_data),
         .input_last({stream_prefix}_last),
@@ -1600,7 +1742,7 @@ def _front_unpack_instance_sv(composition: ScanComposition, *, clk: str) -> str:
     return f"""    {core.module}{_core_param_override_sv(core)} front_unpack (
         .clk({clk}),
         .rst(lane_rst),
-{_core_config_binds_sv(core.config)}        .input_valid(scan_valid),
+{_core_config_binds_sv(core, "front_unpack")}        .input_valid(scan_valid),
         .input_ready(scan_ready),
         .input_data(scan_data),
         .input_last(scan_last),
@@ -1689,7 +1831,7 @@ def _front_gearbox_instance_sv(composition: ScanComposition, *, clk: str) -> str
         .clk({clk}),
         .rst(lane_rst),
         .cfg_input_records(input_length_bytes / 32'd{composition.input_row_bytes}),
-{_core_config_binds_sv(core.config)}        .input_valid(scan_valid),
+{_core_config_binds_sv(core)}        .input_valid(scan_valid),
         .input_ready(scan_ready),
         .input_data(scan_data),
         .input_last(scan_last),
@@ -1737,14 +1879,15 @@ def _front_gearbox_error_latch_sv(composition: ScanComposition) -> str:
     )
 
 
-def _writer_error_priority_sv(num_lanes: int, *, error: str, error_code: str) -> str:
+def _writer_error_priority_sv(composition: ScanComposition, *, error: str, error_code: str) -> str:
     """First-error-wins fall-through over the lane writers (the reader's
-    branch comes first at the call site)."""
+    branch comes first at the call site). A disabled lane's writer did not
+    run this job, so what it holds is an earlier job's and is left out."""
     return "\n".join(
-        f"""            end else if (writer_error_{i}) begin
+        f"""            end else if (writer_error_{i}{f" && {_lane_on(composition, i)}" if composition.lane_enable else ""}) begin
                 {error} = 1'b1;
                 {error_code} = writer_error_code_{i};"""
-        for i in range(num_lanes)
+        for i in range(len(composition.lanes))
     )
 
 
@@ -1878,9 +2021,10 @@ def generate_scan_composition_top_sv(
     grid_bytes = 1 << length_align_bits
     length_ok_check = f"input_length_bytes[{length_align_bits - 1}:0] == {length_align_bits}'d0"
 
-    all_writers_done = " && ".join(f"writer_done_{i}" for i in lanes)
+    # a disabled lane's writer is never started, so it is not waited for
+    all_writers_done = " && ".join(f"(writer_done_{i} || !lane_enable[{i}])" if composition.lane_enable else f"writer_done_{i}" for i in lanes)
     any_writer_busy = " || ".join(f"writer_busy_{i}" for i in lanes)
-    error_priority = _writer_error_priority_sv(num_lanes, error="job_error", error_code="job_error_code")
+    error_priority = _writer_error_priority_sv(composition, error="job_error", error_code="job_error_code")
     handle_table_decls = _handle_table_state_decls_sv(composition, addr_width=addr_width)
     handle_table_block = _handle_table_block_sv(composition, addr_width=addr_width, clk="s_axi_aclk", rst="!s_axi_aresetn", start="job_start")
     handle_error_branch = _handle_table_error_branch_sv(composition, error="job_error", error_code="job_error_code")
@@ -1967,6 +2111,8 @@ def generate_scan_composition_top_sv(
         register_names = register_names + (("INPUT_ADDRESS_HIGH", regs.input_address_high),)
     if uses_load_phase:
         register_names = register_names + (("LOAD_PHASE", regs.load_phase),)
+    if composition.lane_enable:
+        register_names = register_names + (("LANE_ENABLE", regs.lane_enable),)
     if handle_table:
         register_names = register_names + (
             ("HANDLE_INDEX", regs.handle_index),
@@ -1984,6 +2130,20 @@ def generate_scan_composition_top_sv(
     load_phase_write = "                    ADDR_LOAD_PHASE: load_phase <= s_axi_wdata[0];\n" if uses_load_phase else ""
     # leading newline so an unused register leaves the read block byte-identical
     load_phase_read = "\n                    ADDR_LOAD_PHASE: s_axi_rdata <= {31'd0, load_phase};" if uses_load_phase else ""
+    # the lane enable and the config registers: what a host sets between
+    # jobs to say which lanes run and with what settings. Each emits nothing
+    # for a composition that declares none.
+    if composition.lane_enable:
+        lane_enable_decl = f"    reg [{num_lanes - 1}:0] lane_enable;\n"
+        lane_enable_reset = f"            lane_enable <= {{{num_lanes}{{1'b1}}}};\n"
+        lane_enable_write = f"                    ADDR_LANE_ENABLE: lane_enable <= s_axi_wdata[{num_lanes - 1}:0];\n"
+        lane_enable_read = f"\n                    ADDR_LANE_ENABLE: s_axi_rdata <= {_zero_extended('lane_enable', num_lanes)};"
+    else:
+        lane_enable_decl = lane_enable_reset = lane_enable_write = lane_enable_read = ""
+    config_decls = lane_enable_decl + _config_register_decls_sv(composition)
+    config_reset = lane_enable_reset + _config_register_reset_sv(composition)
+    config_write = lane_enable_write + _config_register_write_cases_sv(composition)
+    config_read = lane_enable_read + _config_register_read_cases_sv(composition)
     # the handle-table aperture. The programming registers stage one entry and
     # the CONTROL write commits it (install or free) — a one-cycle pulse, so a
     # single write can never install twice. JOB_HANDLE_* names the handle the
@@ -2045,7 +2205,7 @@ def generate_scan_composition_top_sv(
             input_length_bytes <= 32'd0;
             job_start <= 1'b0;
             length_fail <= 1'b0;
-{load_phase_reset}{handle_reset}{front_stage_error_reset}            prev_done <= 1'b1;
+{load_phase_reset}{config_reset}{handle_reset}{front_stage_error_reset}            prev_done <= 1'b1;
             pipeline_error_reset <= 1'b0;
 {lane_reset_items}
 {lane_count_clear_items.replace("                ", "            ")}
@@ -2059,10 +2219,10 @@ def generate_scan_composition_top_sv(
 {front_stage_error_latch}{lane_count_latch_items}
 """,
         write_cases_extra=f"""{input_address_low_write}{input_address_high_write}                    ADDR_INPUT_LENGTH_LOW: input_length_bytes <= s_axi_wdata;
-{load_phase_write}{handle_write_cases}{write_case_items}
+{load_phase_write}{config_write}{handle_write_cases}{write_case_items}
 """,
         read_cases_extra=f"""                    ADDR_INPUT_ADDRESS_LOW: s_axi_rdata <= input_address[31:0];{input_address_high_read}
-                    ADDR_INPUT_LENGTH_LOW: s_axi_rdata <= input_length_bytes;{load_phase_read}{handle_read_cases}
+                    ADDR_INPUT_LENGTH_LOW: s_axi_rdata <= input_length_bytes;{load_phase_read}{config_read}{handle_read_cases}
                     12'hFC0: s_axi_rdata <= dbg_first_stream_word[31:0];
                     12'hFC4: s_axi_rdata <= dbg_first_stream_word[63:32];
                     12'hFC8: s_axi_rdata <= dbg_first_araddr;
@@ -2106,7 +2266,7 @@ module {module_name} #(
 {input_address_note}    reg [{addr_width - 1}:0] input_address;
     reg [31:0] input_length_bytes;
     reg job_start;
-{load_phase_decl}{handle_table_decls}{lane_reg_decls}
+{load_phase_decl}{config_decls}{handle_table_decls}{lane_reg_decls}
 
     wire reader_busy;
     wire reader_done;
@@ -2279,6 +2439,8 @@ def generate_scan_composition_sim_sv(
         # wide read tiers are validated by the shell-top generation + silicon
         # (the reader/dispatcher RTL are cocotb-proven at all tiers in dau-core)
         raise ScanCompositionError(f"the composition sim harness is 64-bit; data_width={data_width} is a shell-top/silicon path only")
+    if composition.lane_enable or _config_registers(composition):
+        raise ScanCompositionError("the composition sim harness has no register aperture, so it takes no lane enable or config registers")
     num_lanes = len(composition.lanes)
     lanes = range(num_lanes)
     name = module_name if module_name is not None else f"{composition.module_name}_sim"
@@ -2343,7 +2505,7 @@ def generate_scan_composition_sim_sv(
     lane_instances = _lane_units_sv(composition, clk="clk", writer_rst="rst", start="start")
     all_writers_done = " && ".join(f"writer_done_{i}" for i in lanes)
     any_writer_busy = " || ".join(f"writer_busy_{i}" for i in lanes)
-    error_priority = _writer_error_priority_sv(num_lanes, error="error", error_code="error_code")
+    error_priority = _writer_error_priority_sv(composition, error="error", error_code="error_code")
     lane_count_clears = "\n".join(f"            lane_bar_count_{i} <= 64'd0;" for i in lanes)
     lane_count_start_clears = "\n".join(f"                lane_bar_count_{i} <= 64'd0;" for i in lanes)
     lane_count_latches = "\n".join(
