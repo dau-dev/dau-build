@@ -1567,3 +1567,146 @@ def test_core_instance_maps_are_read_only() -> None:
     with pytest.raises(TypeError):
         core.params["WIDTH"] = 16  # ty: ignore[invalid-assignment]
     assert core.model_dump()["params"] == {"WIDTH": 8}
+
+
+def _two_query_composition(**fields) -> ScanComposition:
+    """Two wide lanes for two queries behind one packed front: a filtered
+    sum and a kept-groups sum. The filter constant, the sink's 64-bit
+    threshold and the front's first field width are config registers."""
+    return ScanComposition(
+        name="two-queries",
+        module_name="dau_mm_two_query_job",
+        front_unpack=CoreInstance(
+            module="dau_row_unpack",
+            config={"cfg_field0_width": "6'd16", "cfg_bypass": "1'b0"},
+            params={"OUT_WIDTH": 1024},
+            config_registers={"cfg_field0_width": 0x400},
+        ),
+        lanes=(
+            Lane(
+                cores=(
+                    CoreInstance(
+                        module="dau_wide_row_predicate_filter",
+                        config={"cfg_op0": "3'd6", "cfg_constant0": "32'd8766"},
+                        params={"SLOTS": 8},
+                        config_registers={"cfg_constant0": 0x404},
+                    ),
+                    CoreInstance(module="dau_wide_field_sum_aggregation", config={"cfg_field_mask": "4'b0010"}, params={"SLOTS": 8}),
+                ),
+                count_port="record_count",
+            ),
+            Lane(
+                cores=(
+                    CoreInstance(
+                        module="dau_wide_grouped_field_sum_aggregation",
+                        config={"cfg_keep_constant": "64'd300"},
+                        params={"SLOTS": 8},
+                        config_registers={"cfg_keep_constant": 0x408},
+                    ),
+                ),
+                count_port="record_count",
+            ),
+        ),
+        data_width=512,
+        wide_lane=True,
+        **fields,
+    )
+
+
+def test_a_config_register_replaces_the_literal_and_resets_to_it() -> None:
+    sv = generate_scan_composition_top_sv(_two_query_composition(), platform_id="DPV2")
+
+    # the port binds to its register; a port without one keeps its literal
+    assert "        .cfg_constant0(chain_0_0_cfg_constant0),\n" in sv
+    assert "        .cfg_op0(3'd6),\n" in sv
+    assert "        .cfg_field0_width(front_unpack_cfg_field0_width),\n" in sv
+    assert "        .cfg_keep_constant(sink_1_cfg_keep_constant),\n" in sv
+    assert "    reg [31:0] chain_0_0_cfg_constant0;\n" in sv
+    assert "    reg [5:0] front_unpack_cfg_field0_width;\n" in sv
+    assert "    reg [63:0] sink_1_cfg_keep_constant;\n" in sv
+    assert "            chain_0_0_cfg_constant0 <= 32'd8766;\n" in sv
+    assert "            sink_1_cfg_keep_constant <= 64'd300;\n" in sv
+    # one word a register, two for the 64-bit one, each readable
+    assert "                    12'h400: front_unpack_cfg_field0_width[5:0] <= s_axi_wdata[5:0];\n" in sv
+    assert "                    12'h404: chain_0_0_cfg_constant0[31:0] <= s_axi_wdata[31:0];\n" in sv
+    assert "                    12'h408: sink_1_cfg_keep_constant[31:0] <= s_axi_wdata[31:0];\n" in sv
+    assert "                    12'h40C: sink_1_cfg_keep_constant[63:32] <= s_axi_wdata[31:0];\n" in sv
+    assert "                    12'h40C: s_axi_rdata <= sink_1_cfg_keep_constant[63:32];" in sv
+    assert "                    12'h400: s_axi_rdata <= {26'd0, front_unpack_cfg_field0_width[5:0]};" in sv
+    assert "lane_enable" not in sv
+
+
+def test_a_composition_without_config_registers_emits_as_before() -> None:
+    plain = _two_query_composition()
+    assert plain.front_unpack is not None
+    stripped = plain.model_copy(
+        update={
+            "front_unpack": plain.front_unpack.model_copy(update={"config_registers": {}}),
+            "lanes": tuple(
+                lane.model_copy(update={"cores": tuple(core.model_copy(update={"config_registers": {}}) for core in lane.cores)})
+                for lane in plain.lanes
+            ),
+        }
+    )
+    sv = generate_scan_composition_top_sv(stripped, platform_id="DPV2")
+
+    assert "        .cfg_constant0(32'd8766),\n" in sv
+    assert "12'h400" not in sv and "reg [31:0] chain_0_0" not in sv
+
+
+def test_lane_enable_gates_a_lane_out_of_the_job() -> None:
+    sv = generate_scan_composition_top_sv(_two_query_composition(lane_enable=True), platform_id="DPV2")
+
+    assert "    localparam [11:0] ADDR_LANE_ENABLE = 12'h088;\n" in sv
+    assert "    reg [1:0] lane_enable;\n" in sv
+    # every lane runs until a host says otherwise
+    assert "            lane_enable <= {2{1'b1}};\n" in sv
+    assert "                    ADDR_LANE_ENABLE: lane_enable <= s_axi_wdata[1:0];\n" in sv
+    assert "                    ADDR_LANE_ENABLE: s_axi_rdata <= {30'd0, lane_enable};" in sv
+    for i in (0, 1):
+        # a disabled lane takes no rows and does not stall the broadcast
+        assert f"    assign filt_out_valid_{i} = bcast_valid[{i}] && lane_enable[{i}];\n" in sv
+        assert f"    assign bcast_ready[{i}] = filt_out_ready_{i} || !lane_enable[{i}];\n" in sv
+        # its writer is not started, is not waited for, and reports no error
+        assert f"        .start(unit_start && lane_enable[{i}]),\n" in sv
+        assert f"            end else if (writer_error_{i} && lane_enable[{i}]) begin\n" in sv
+    assert "(reader_done && (writer_done_0 || !lane_enable[0]) && (writer_done_1 || !lane_enable[1]))" in sv
+
+
+def test_lane_enable_gates_a_single_wide_lane_and_a_partitioned_lane() -> None:
+    single = _two_query_composition(lane_enable=True)
+    single = single.model_copy(update={"lanes": single.lanes[:1]})
+    sv = generate_scan_composition_top_sv(single, platform_id="DPV2")
+    assert "    assign filt_out_valid_0 = feed_valid && lane_enable[0];\n" in sv
+    assert "    assign feed_ready = filt_out_ready_0 || !lane_enable[0];\n" in sv
+
+    sv = generate_scan_composition_top_sv(_chained_composition().model_copy(update={"lane_enable": True}), platform_id="DPV1")
+    assert "    wire partition_ready_0;\n    assign bcast_ready[0] = partition_ready_0 || !lane_enable[0];\n" in sv
+    assert "        .input_valid(bcast_valid[0] && lane_enable[0]),\n        .input_ready(partition_ready_0),\n" in sv
+    assert "    assign bcast_ready[1] = filt_out_ready_1 || !lane_enable[1];\n" in sv
+
+
+def test_config_register_and_lane_enable_refusals() -> None:
+    def with_register(port: str, offset: int, config: dict[str, str] | None = None) -> ScanComposition:
+        plain = _two_query_composition()
+        sink = plain.lanes[1].cores[0]
+        sink = sink.model_copy(update={"config_registers": {port: offset}, **({"config": config} if config else {})})
+        return plain.model_copy(update={"lanes": (plain.lanes[0], Lane(cores=(sink,), count_port="record_count"))})
+
+    for composition, message in (
+        (with_register("cfg_missing", 0x408), "names no config port"),
+        (with_register("cfg_keep_constant", 0x408, {"cfg_keep_constant": "threshold"}), "resets to a sized literal"),
+        (with_register("cfg_keep_constant", 0x40A), "must be word-aligned"),
+        (with_register("cfg_keep_constant", 0x120), "must be word-aligned between the lane block's end"),
+        (with_register("cfg_keep_constant", 0xFBC), "must be word-aligned"),
+        (with_register("cfg_keep_constant", 0x400), "both decode 0x400"),
+    ):
+        with pytest.raises(ScanCompositionError, match=message):
+            generate_scan_composition_top_sv(composition, platform_id="DPV2")
+    with pytest.raises(ScanCompositionError, match="lane_enable needs the broadcast"):
+        generate_scan_composition_top_sv(_sorted_scan_composition().model_copy(update={"lane_enable": True}), platform_id="DPV1")
+    narrow = _bar_noc_composition()
+    with pytest.raises(ScanCompositionError, match="33 lanes do not fit"):
+        generate_scan_composition_top_sv(narrow.model_copy(update={"lanes": narrow.lanes[:1] * 33, "lane_enable": True}), platform_id="DPV1")
+    with pytest.raises(ScanCompositionError, match="has no register aperture"):
+        generate_scan_composition_sim_sv(narrow.model_copy(update={"lane_enable": True}))
