@@ -1638,6 +1638,7 @@ def test_a_config_register_replaces_the_literal_and_resets_to_it() -> None:
 
 def test_a_composition_without_config_registers_emits_as_before() -> None:
     plain = _two_query_composition()
+    assert plain.front_unpack is not None
     stripped = plain.model_copy(
         update={
             "front_unpack": plain.front_unpack.model_copy(update={"config_registers": {}}),

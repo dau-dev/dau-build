@@ -541,9 +541,20 @@ def _config_registers(composition: ScanComposition) -> list[tuple[str, int, str,
     registers = []
     for instance, core in _config_register_instances(composition):
         for port, offset in core.config_registers.items():
-            literal = core.config[port]
-            registers.append((f"{instance}_{port}", int(_SIZED_LITERAL.fullmatch(literal)[1]), literal, offset))
+            registers.append((f"{instance}_{port}", _config_register_width(instance, core, port), core.config[port], offset))
     return registers
+
+
+def _config_register_width(instance: str, core: CoreInstance, port: str) -> int:
+    """The width of the register behind ``port``, read from the sized
+    literal the port is bound to."""
+    literal = core.config.get(port)
+    if literal is None:
+        raise ScanCompositionError(f"{instance}: config register {port!r} names no config port of {core.module!r}")
+    match = _SIZED_LITERAL.fullmatch(literal)
+    if match is None:
+        raise ScanCompositionError(f"{instance}: {port!r} is bound to {literal!r}; a config register resets to a sized literal such as 32'd8766")
+    return int(match[1])
 
 
 def _validate_config_registers(composition: ScanComposition) -> None:
@@ -554,15 +565,7 @@ def _validate_config_registers(composition: ScanComposition) -> None:
     taken: dict[int, str] = {}
     for instance, core in _config_register_instances(composition):
         for port, offset in core.config_registers.items():
-            literal = core.config.get(port)
-            if literal is None:
-                raise ScanCompositionError(f"{instance}: config register {port!r} names no config port of {core.module!r}")
-            match = _SIZED_LITERAL.fullmatch(literal)
-            if match is None:
-                raise ScanCompositionError(
-                    f"{instance}: {port!r} is bound to {literal!r}; a config register resets to a sized literal such as 32'd8766"
-                )
-            words = (int(match[1]) + 31) // 32
+            words = (_config_register_width(instance, core, port) + 31) // 32
             if offset % 4 or offset < floor or offset + 4 * words > _DEBUG_REGISTER_BASE:
                 raise ScanCompositionError(
                     f"{instance}: {port!r} at {offset:#x} must be word-aligned between the lane block's end ({floor:#x}) and {_DEBUG_REGISTER_BASE:#x}"
