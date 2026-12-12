@@ -477,9 +477,15 @@ def _validate_composition_shape(composition: ScanComposition) -> None:
     # rules — structural only, the walker carries no registry): the reserved
     # load_phase binding is legal ONLY on cfg_load at a lane's first chain
     # stage, uniformly across lanes, with nothing between the reader and the
-    # load cores that would transform the LOAD image
+    # load cores that would transform the LOAD image. A front unpacker is
+    # such a transform unless it binds cfg_bypass to the same symbol, and a
+    # loadless lane is harmless when the lanes have enables: a LOAD job
+    # enables only the lane it loads
     def _binds_load(core: CoreInstance | None) -> bool:
         return core is not None and core.config.get("cfg_load") == "load_phase"
+
+    def _bypasses_load(core: CoreInstance | None) -> bool:
+        return core is not None and core.config.get("cfg_bypass") == "load_phase"
 
     def _stray(core: CoreInstance | None, allowed: bool) -> None:
         if core is None:
@@ -491,7 +497,12 @@ def _validate_composition_shape(composition: ScanComposition) -> None:
                 )
 
     _stray(composition.partitioner, allowed=False)
-    _stray(composition.front_unpack, allowed=False)
+    if composition.front_unpack is not None:
+        for key, value in composition.front_unpack.config.items():
+            if value == "load_phase" and key != "cfg_bypass":
+                raise ScanCompositionError(
+                    f"front unpacker {composition.front_unpack.module!r} binds {key!r} to the reserved 'load_phase' symbol; only cfg_bypass may"
+                )
     _stray(composition.front_gearbox, allowed=False)
     for lane in composition.lanes:
         _stray(lane.sink, allowed=False)
@@ -499,18 +510,22 @@ def _validate_composition_shape(composition: ScanComposition) -> None:
         for index, stage in enumerate(lane.chain):
             _stray(stage, allowed=index == 0)
     load_lanes = sum(1 for lane in composition.lanes if lane.chain and _binds_load(lane.chain[0]))
+    if not load_lanes and _bypasses_load(composition.front_unpack):
+        raise ScanCompositionError("the front unpacker binds cfg_bypass to 'load_phase', but no lane loads an image")
     if load_lanes:
-        if load_lanes != len(composition.lanes):
+        if load_lanes != len(composition.lanes) and not composition.lane_enable:
             raise ScanCompositionError(
                 f"a two-phase composition must bind cfg_load to 'load_phase' at chain[0] of EVERY lane "
                 f"({load_lanes} of {len(composition.lanes)} lanes do); a loadless lane would misread the LOAD image as rows"
             )
         if composition.partitioner is not None:
             raise ScanCompositionError("a two-phase composition cannot use a shared partitioner: the LOAD image must broadcast to every lane")
-        if composition.front_unpack is not None:
-            raise ScanCompositionError("a two-phase composition cannot use a front unpacker: it would re-slice the LOAD image words")
+        if composition.front_unpack is not None and not _bypasses_load(composition.front_unpack):
+            raise ScanCompositionError(
+                "a two-phase composition's front unpacker must bind cfg_bypass to 'load_phase': unpacking would re-slice the LOAD image words"
+            )
         for lane in composition.lanes:
-            if lane.partition is not None:
+            if lane.partition is not None and _binds_load(lane.chain[0] if lane.chain else None):
                 raise ScanCompositionError(
                     f"a two-phase composition cannot use per-lane partition filters: {lane.partition.module!r} would filter the LOAD image"
                 )
