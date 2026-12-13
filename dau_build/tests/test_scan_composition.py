@@ -1673,6 +1673,49 @@ def test_lane_enable_gates_a_lane_out_of_the_job() -> None:
     assert "(reader_done && (writer_done_0 || !lane_enable[0]) && (writer_done_1 || !lane_enable[1]))" in sv
 
 
+def _two_query_membership_composition(*, bypass: str = "load_phase", **fields) -> ScanComposition:
+    """The two-query composition with a third lane behind a membership
+    filter. The front passes the lane's LOAD image in bypass."""
+    plain = _two_query_composition(**fields)
+    assert plain.front_unpack is not None
+    member = Lane(
+        cores=(
+            CoreInstance(
+                module="dau_wide_key_membership_filter",
+                config={"cfg_load": "load_phase", "cfg_mode": "1'b0", "cfg_kind": "2'd1"},
+                params={"SLOTS": 8, "KEY_SPACE": 4096},
+            ),
+            CoreInstance(module="dau_wide_field_sum_aggregation", config={"cfg_field_mask": "4'b0010"}, params={"SLOTS": 8}),
+        ),
+        count_port="record_count",
+    )
+    front = plain.front_unpack.model_copy(update={"config": {**plain.front_unpack.config, "cfg_bypass": bypass}})
+    return ScanComposition.model_validate(
+        {**{name: getattr(plain, name) for name in type(plain).model_fields}, "front_unpack": front, "lanes": (*plain.lanes, member)}
+    )
+
+
+def test_a_load_image_passes_a_bypassing_front_to_the_one_lane_that_loads() -> None:
+    """The phase register drives the front's bypass and the load core's
+    select. The lanes that load nothing are legal beside it because each has
+    an enable, which a LOAD job clears."""
+    sv = generate_scan_composition_top_sv(_two_query_membership_composition(lane_enable=True), platform_id="DPV2")
+
+    assert "    reg load_phase;\n" in sv
+    assert "        .cfg_bypass(load_phase),\n" in sv.split("dau_row_unpack")[1].split(");")[0]
+    assert "        .cfg_load(load_phase),\n" in sv.split("dau_wide_key_membership_filter")[1].split(");")[0]
+
+    with pytest.raises(ValueError, match=r"at chain\[0\] of EVERY lane"):
+        _two_query_membership_composition()
+    with pytest.raises(ValueError, match="front unpacker must bind cfg_bypass to 'load_phase'"):
+        _two_query_membership_composition(bypass="1'b0", lane_enable=True)
+    plain = _two_query_composition()
+    assert plain.front_unpack is not None
+    stray = plain.front_unpack.model_copy(update={"config": {**plain.front_unpack.config, "cfg_bypass": "load_phase"}})
+    with pytest.raises(ScanCompositionError, match="but no lane loads an image"):
+        generate_scan_composition_top_sv(plain.model_copy(update={"front_unpack": stray}), platform_id="DPV2")
+
+
 def test_lane_enable_gates_a_single_wide_lane_and_a_partitioned_lane() -> None:
     single = _two_query_composition(lane_enable=True)
     single = single.model_copy(update={"lanes": single.lanes[:1]})
