@@ -136,6 +136,9 @@ module dau_mm_bar_noc_job #(
 
     wire write_fire;
     wire read_fire;
+    reg write_pending;
+    reg [11:0] write_addr;
+    reg [31:0] write_data;
     reg read_pending;
     reg [11:0] read_addr;
     wire [31:0] identity_rdata;
@@ -339,7 +342,7 @@ module dau_mm_bar_noc_job #(
     reg pipeline_error_reset;
     wire lane_rst = !s_axi_aresetn || pipeline_error_reset;
 
-    assign write_fire = !s_axi_bvalid && s_axi_awvalid && s_axi_wvalid;
+    assign write_fire = !s_axi_bvalid && !write_pending && s_axi_awvalid && s_axi_wvalid;
     assign read_fire = !write_fire && !s_axi_rvalid && !read_pending && s_axi_arvalid;
     assign s_axi_bresp = 2'b00;
     assign s_axi_rresp = 2'b00;
@@ -846,6 +849,9 @@ module dau_mm_bar_noc_job #(
             s_axi_arready <= 1'b0;
             s_axi_rdata <= 32'h0000_0000;
             s_axi_rvalid <= 1'b0;
+            write_pending <= 1'b0;
+            write_addr <= 12'd0;
+            write_data <= 32'd0;
             read_pending <= 1'b0;
             read_addr <= 12'd0;
             input_address <= 32'd0;
@@ -890,15 +896,21 @@ module dau_mm_bar_noc_job #(
             s_axi_arready <= read_fire;
 
             if (write_fire) begin
+                write_addr <= s_axi_awaddr[11:0];
+                write_data <= s_axi_wdata;
+                write_pending <= 1'b1;
+            end
+            if (write_pending) begin
                 s_axi_bvalid <= 1'b1;
-                case (s_axi_awaddr[11:0])
-                    ADDR_JOB_CONTROL: job_start <= s_axi_wdata[0];
-                    ADDR_INPUT_ADDRESS_LOW: input_address <= s_axi_wdata[31:0];
-                    ADDR_INPUT_LENGTH_LOW: input_length_bytes <= s_axi_wdata;
-                    ADDR_LANE0_OUTPUT_ADDRESS: lane_output_address_0 <= s_axi_wdata;
-                    ADDR_LANE1_OUTPUT_ADDRESS: lane_output_address_1 <= s_axi_wdata;
-                    ADDR_LANE2_OUTPUT_ADDRESS: lane_output_address_2 <= s_axi_wdata;
-                    ADDR_LANE3_OUTPUT_ADDRESS: lane_output_address_3 <= s_axi_wdata;
+                write_pending <= 1'b0;
+                case (write_addr)
+                    ADDR_JOB_CONTROL: job_start <= write_data[0];
+                    ADDR_INPUT_ADDRESS_LOW: input_address <= write_data[31:0];
+                    ADDR_INPUT_LENGTH_LOW: input_length_bytes <= write_data;
+                    ADDR_LANE0_OUTPUT_ADDRESS: lane_output_address_0 <= write_data;
+                    ADDR_LANE1_OUTPUT_ADDRESS: lane_output_address_1 <= write_data;
+                    ADDR_LANE2_OUTPUT_ADDRESS: lane_output_address_2 <= write_data;
+                    ADDR_LANE3_OUTPUT_ADDRESS: lane_output_address_3 <= write_data;
                     default: ;  // other job fields accepted and ignored
                 endcase
             end else if (s_axi_bvalid && s_axi_bready) begin

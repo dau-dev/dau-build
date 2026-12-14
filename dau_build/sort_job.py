@@ -157,10 +157,10 @@ def generate_sort_job_top_sv(job: SortJob, *, generated_by: str = _DEFAULT_GENER
     if wide_address:
         register_names = register_names + (("HANDLE_BASE_HIGH", regs.handle_base_high),)
     handle_base_write = (
-        f"                    ADDR_HANDLE_BASE_LOW: handle_base[31:0] <= s_axi_wdata;\n"
-        f"                    ADDR_HANDLE_BASE_HIGH: handle_base[{addr_width - 1}:32] <= s_axi_wdata[{addr_width - 33}:0];\n"
+        f"                    ADDR_HANDLE_BASE_LOW: handle_base[31:0] <= write_data;\n"
+        f"                    ADDR_HANDLE_BASE_HIGH: handle_base[{addr_width - 1}:32] <= write_data[{addr_width - 33}:0];\n"
         if wide_address
-        else f"                    ADDR_HANDLE_BASE_LOW: handle_base <= s_axi_wdata[{addr_width - 1}:0];\n"
+        else f"                    ADDR_HANDLE_BASE_LOW: handle_base <= write_data[{addr_width - 1}:0];\n"
     )
     handle_base_read = f"\n                    ADDR_HANDLE_BASE_HIGH: s_axi_rdata <= handle_base[{addr_width - 1}:32];" if wide_address else ""
     register_process = _axi_lite_register_process_sv(
@@ -183,20 +183,20 @@ def generate_sort_job_top_sv(job: SortJob, *, generated_by: str = _DEFAULT_GENER
         tick_extra="""            handle_install <= 1'b0;
             handle_free <= 1'b0;
 """,
-        write_cases_extra=f"""                    ADDR_INPUT_LENGTH_LOW: input_length_bytes <= s_axi_wdata;
-                    ADDR_HANDLE_INDEX: handle_index <= s_axi_wdata;
-{handle_base_write}                    ADDR_HANDLE_LENGTH: handle_length <= s_axi_wdata;
-                    ADDR_HANDLE_GENERATION: handle_generation <= s_axi_wdata;
+        write_cases_extra=f"""                    ADDR_INPUT_LENGTH_LOW: input_length_bytes <= write_data;
+                    ADDR_HANDLE_INDEX: handle_index <= write_data;
+{handle_base_write}                    ADDR_HANDLE_LENGTH: handle_length <= write_data;
+                    ADDR_HANDLE_GENERATION: handle_generation <= write_data;
                     ADDR_HANDLE_CONTROL: begin
-                        handle_install <= s_axi_wdata[{HANDLE_CONTROL_INSTALL_BIT}];
-                        handle_free <= s_axi_wdata[{HANDLE_CONTROL_FREE_BIT}];
+                        handle_install <= write_data[{HANDLE_CONTROL_INSTALL_BIT}];
+                        handle_free <= write_data[{HANDLE_CONTROL_FREE_BIT}];
                     end
-                    ADDR_JOB_HANDLE_ID: job_handle_id <= s_axi_wdata;
-                    ADDR_JOB_HANDLE_GENERATION: job_handle_generation <= s_axi_wdata;
-                    ADDR_SORT_REGION_A_HANDLE_ID: region_a_handle_id <= s_axi_wdata;
-                    ADDR_SORT_REGION_A_HANDLE_GENERATION: region_a_handle_generation <= s_axi_wdata;
-                    ADDR_SORT_REGION_B_HANDLE_ID: region_b_handle_id <= s_axi_wdata;
-                    ADDR_SORT_REGION_B_HANDLE_GENERATION: region_b_handle_generation <= s_axi_wdata;
+                    ADDR_JOB_HANDLE_ID: job_handle_id <= write_data;
+                    ADDR_JOB_HANDLE_GENERATION: job_handle_generation <= write_data;
+                    ADDR_SORT_REGION_A_HANDLE_ID: region_a_handle_id <= write_data;
+                    ADDR_SORT_REGION_A_HANDLE_GENERATION: region_a_handle_generation <= write_data;
+                    ADDR_SORT_REGION_B_HANDLE_ID: region_b_handle_id <= write_data;
+                    ADDR_SORT_REGION_B_HANDLE_GENERATION: region_b_handle_generation <= write_data;
 """,
         read_cases_extra=f"""                    ADDR_INPUT_LENGTH_LOW: s_axi_rdata <= input_length_bytes;
                     ADDR_RESULT_LENGTH_LOW: s_axi_rdata <= (job_done && !job_error) ? input_length_bytes : 32'd0;

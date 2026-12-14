@@ -612,7 +612,7 @@ def _config_register_words(composition: ScanComposition) -> list[tuple[int, str,
 
 def _config_register_write_cases_sv(composition: ScanComposition) -> str:
     return "".join(
-        f"                    12'h{offset:03X}: {slice_} <= s_axi_wdata[{bits - 1}:0];\n"
+        f"                    12'h{offset:03X}: {slice_} <= write_data[{bits - 1}:0];\n"
         for offset, slice_, bits in _config_register_words(composition)
     )
 
@@ -776,6 +776,9 @@ def _axi_lite_decode_wires_sv() -> str:
     """Wire declarations for the shared AXI-Lite register decode."""
     return """    wire write_fire;
     wire read_fire;
+    reg write_pending;
+    reg [11:0] write_addr;
+    reg [31:0] write_data;
     reg read_pending;
     reg [11:0] read_addr;
     wire [31:0] identity_rdata;
@@ -784,9 +787,10 @@ def _axi_lite_decode_wires_sv() -> str:
 
 def _axi_lite_decode_assigns_sv() -> str:
     """Single-outstanding AXI-Lite decode: a write wins over a concurrent
-    read; responses are always OKAY. A read is accepted, then answered a
-    cycle later from the latched address (see the register process)."""
-    return """    assign write_fire = !s_axi_bvalid && s_axi_awvalid && s_axi_wvalid;
+    read; responses are always OKAY. A write and a read are each accepted,
+    then applied or answered a cycle later from the latched address (see the
+    register process)."""
+    return """    assign write_fire = !s_axi_bvalid && !write_pending && s_axi_awvalid && s_axi_wvalid;
     assign read_fire = !write_fire && !s_axi_rvalid && !read_pending && s_axi_arvalid;
     assign s_axi_bresp = 2'b00;
     assign s_axi_rresp = 2'b00;"""
@@ -833,7 +837,13 @@ def _axi_lite_register_process_sv(
     accepted, and the data is selected from the latched address the cycle
     after. The address arrives from the interconnect on the faster XDMA
     clock, so selecting from it directly left the decode and the register
-    mux half a job-clock period, which a 44-lane design missed by 0.27 ns."""
+    mux half a job-clock period, which a 44-lane design missed by 0.27 ns.
+
+    A write takes two cycles for the same reason: the address and data are
+    latched when the write is accepted, and the register is written (and the
+    response raised) the cycle after. Decoding the interconnect's address
+    straight into the config registers' enables missed 125 MHz by 0.19 ns in
+    a five-query design."""
     return f"""    always @(posedge s_axi_aclk) begin
         if (!s_axi_aresetn) begin
             s_axi_awready <= 1'b0;
@@ -842,6 +852,9 @@ def _axi_lite_register_process_sv(
             s_axi_arready <= 1'b0;
             s_axi_rdata <= 32'h0000_0000;
             s_axi_rvalid <= 1'b0;
+            write_pending <= 1'b0;
+            write_addr <= 12'd0;
+            write_data <= 32'd0;
             read_pending <= 1'b0;
             read_addr <= 12'd0;
 {reset_extra}        end else begin
@@ -851,9 +864,15 @@ def _axi_lite_register_process_sv(
             s_axi_arready <= read_fire;
 
             if (write_fire) begin
+                write_addr <= s_axi_awaddr[11:0];
+                write_data <= s_axi_wdata;
+                write_pending <= 1'b1;
+            end
+            if (write_pending) begin
                 s_axi_bvalid <= 1'b1;
-                case (s_axi_awaddr[11:0])
-                    ADDR_JOB_CONTROL: job_start <= s_axi_wdata[0];
+                write_pending <= 1'b0;
+                case (write_addr)
+                    ADDR_JOB_CONTROL: job_start <= write_data[0];
 {write_cases_extra}                    default: ;  // {write_default_comment}
                 endcase
             end else if (s_axi_bvalid && s_axi_bready) begin
@@ -2079,12 +2098,12 @@ def generate_scan_composition_top_sv(
     # unreachable, so a lane could only ever write below 4 GiB
     if addr_width > 32:
         write_case_items = "\n".join(
-            f"                    ADDR_LANE{i}_OUTPUT_ADDRESS: lane_output_address_{i}[31:0] <= s_axi_wdata;\n"
-            f"                    ADDR_LANE{i}_OUTPUT_ADDRESS_HIGH: lane_output_address_{i}[{addr_width - 1}:32] <= s_axi_wdata[{addr_width - 33}:0];"
+            f"                    ADDR_LANE{i}_OUTPUT_ADDRESS: lane_output_address_{i}[31:0] <= write_data;\n"
+            f"                    ADDR_LANE{i}_OUTPUT_ADDRESS_HIGH: lane_output_address_{i}[{addr_width - 1}:32] <= write_data[{addr_width - 33}:0];"
             for i in lanes
         )
     else:
-        write_case_items = "\n".join(f"                    ADDR_LANE{i}_OUTPUT_ADDRESS: lane_output_address_{i} <= s_axi_wdata;" for i in lanes)
+        write_case_items = "\n".join(f"                    ADDR_LANE{i}_OUTPUT_ADDRESS: lane_output_address_{i} <= write_data;" for i in lanes)
     read_case_items = "\n".join(
         f"""                    ADDR_LANE{i}_OUTPUT_ADDRESS: s_axi_rdata <= lane_output_address_{i}[31:0];
                     ADDR_LANE{i}_RESULT_LENGTH: s_axi_rdata <= lane_result_length_{i};
@@ -2103,12 +2122,12 @@ def generate_scan_composition_top_sv(
     )
     wide_address = addr_width > 32
     input_address_low_write = (
-        "                    ADDR_INPUT_ADDRESS_LOW: input_address[31:0] <= s_axi_wdata;\n"
+        "                    ADDR_INPUT_ADDRESS_LOW: input_address[31:0] <= write_data;\n"
         if wide_address
-        else f"                    ADDR_INPUT_ADDRESS_LOW: input_address <= s_axi_wdata[{addr_width - 1}:0];\n"
+        else f"                    ADDR_INPUT_ADDRESS_LOW: input_address <= write_data[{addr_width - 1}:0];\n"
     )
     input_address_high_write = (
-        f"                    ADDR_INPUT_ADDRESS_HIGH: input_address[{addr_width - 1}:32] <= s_axi_wdata[{addr_width - 33}:0];\n"
+        f"                    ADDR_INPUT_ADDRESS_HIGH: input_address[{addr_width - 1}:32] <= write_data[{addr_width - 33}:0];\n"
         if wide_address
         else ""
     )
@@ -2145,7 +2164,7 @@ def generate_scan_composition_top_sv(
             register_names = register_names + (("HANDLE_BASE_HIGH", regs.handle_base_high),)
     localparams = _register_localparams_sv(register_names)
     load_phase_reset = "            load_phase <= 1'b0;\n" if uses_load_phase else ""
-    load_phase_write = "                    ADDR_LOAD_PHASE: load_phase <= s_axi_wdata[0];\n" if uses_load_phase else ""
+    load_phase_write = "                    ADDR_LOAD_PHASE: load_phase <= write_data[0];\n" if uses_load_phase else ""
     # leading newline so an unused register leaves the read block byte-identical
     load_phase_read = "\n                    ADDR_LOAD_PHASE: s_axi_rdata <= {31'd0, load_phase};" if uses_load_phase else ""
     # the lane enable and the config registers: what a host sets between
@@ -2154,7 +2173,7 @@ def generate_scan_composition_top_sv(
     if composition.lane_enable:
         lane_enable_decl = f"    reg [{num_lanes - 1}:0] lane_enable;\n"
         lane_enable_reset = f"            lane_enable <= {{{num_lanes}{{1'b1}}}};\n"
-        lane_enable_write = f"                    ADDR_LANE_ENABLE: lane_enable <= s_axi_wdata[{num_lanes - 1}:0];\n"
+        lane_enable_write = f"                    ADDR_LANE_ENABLE: lane_enable <= write_data[{num_lanes - 1}:0];\n"
         lane_enable_read = f"\n                    ADDR_LANE_ENABLE: s_axi_rdata <= {_zero_extended('lane_enable', num_lanes)};"
     else:
         lane_enable_decl = lane_enable_reset = lane_enable_write = lane_enable_read = ""
@@ -2171,10 +2190,10 @@ def generate_scan_composition_top_sv(
     # reading slot zero.
     if handle_table:
         handle_base_write = (
-            f"                    ADDR_HANDLE_BASE_LOW: handle_base[31:0] <= s_axi_wdata;\n"
-            f"                    ADDR_HANDLE_BASE_HIGH: handle_base[{addr_width - 1}:32] <= s_axi_wdata[{addr_width - 33}:0];\n"
+            f"                    ADDR_HANDLE_BASE_LOW: handle_base[31:0] <= write_data;\n"
+            f"                    ADDR_HANDLE_BASE_HIGH: handle_base[{addr_width - 1}:32] <= write_data[{addr_width - 33}:0];\n"
             if wide_address
-            else f"                    ADDR_HANDLE_BASE_LOW: handle_base <= s_axi_wdata[{addr_width - 1}:0];\n"
+            else f"                    ADDR_HANDLE_BASE_LOW: handle_base <= write_data[{addr_width - 1}:0];\n"
         )
         handle_base_read = f"\n                    ADDR_HANDLE_BASE_HIGH: s_axi_rdata <= handle_base[{addr_width - 1}:32];" if wide_address else ""
         handle_reset = f"""            handle_index <= 32'd0;
@@ -2189,15 +2208,15 @@ def generate_scan_composition_top_sv(
         handle_tick = """            handle_install <= 1'b0;
             handle_free <= 1'b0;
 """
-        handle_write_cases = f"""                    ADDR_HANDLE_INDEX: handle_index <= s_axi_wdata;
-{handle_base_write}                    ADDR_HANDLE_LENGTH: handle_length <= s_axi_wdata;
-                    ADDR_HANDLE_GENERATION: handle_generation <= s_axi_wdata;
+        handle_write_cases = f"""                    ADDR_HANDLE_INDEX: handle_index <= write_data;
+{handle_base_write}                    ADDR_HANDLE_LENGTH: handle_length <= write_data;
+                    ADDR_HANDLE_GENERATION: handle_generation <= write_data;
                     ADDR_HANDLE_CONTROL: begin
-                        handle_install <= s_axi_wdata[{HANDLE_CONTROL_INSTALL_BIT}];
-                        handle_free <= s_axi_wdata[{HANDLE_CONTROL_FREE_BIT}];
+                        handle_install <= write_data[{HANDLE_CONTROL_INSTALL_BIT}];
+                        handle_free <= write_data[{HANDLE_CONTROL_FREE_BIT}];
                     end
-                    ADDR_JOB_HANDLE_ID: job_handle_id <= s_axi_wdata;
-                    ADDR_JOB_HANDLE_GENERATION: job_handle_generation <= s_axi_wdata;
+                    ADDR_JOB_HANDLE_ID: job_handle_id <= write_data;
+                    ADDR_JOB_HANDLE_GENERATION: job_handle_generation <= write_data;
 """
         # CONTROL reads back the resolution state rather than the write bits
         # (which are pulses and would always read zero): a host that sees a
@@ -2236,7 +2255,7 @@ def generate_scan_composition_top_sv(
             end
 {front_stage_error_latch}{lane_count_latch_items}
 """,
-        write_cases_extra=f"""{input_address_low_write}{input_address_high_write}                    ADDR_INPUT_LENGTH_LOW: input_length_bytes <= s_axi_wdata;
+        write_cases_extra=f"""{input_address_low_write}{input_address_high_write}                    ADDR_INPUT_LENGTH_LOW: input_length_bytes <= write_data;
 {load_phase_write}{config_write}{handle_write_cases}{write_case_items}
 """,
         read_cases_extra=f"""                    ADDR_INPUT_ADDRESS_LOW: s_axi_rdata <= input_address[31:0];{input_address_high_read}
