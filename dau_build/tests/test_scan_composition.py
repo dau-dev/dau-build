@@ -530,7 +530,7 @@ def test_load_phase_binding_emits_the_register_and_drives_cfg_load() -> None:
     # the register: declared, decoded at 0x084, reset to probe, readable
     assert "    reg load_phase;\n" in text
     assert "    localparam [11:0] ADDR_LOAD_PHASE = 12'h084;" in text
-    assert "                    ADDR_LOAD_PHASE: load_phase <= s_axi_wdata[0];" in text
+    assert "                    ADDR_LOAD_PHASE: load_phase <= write_data[0];" in text
     assert "                    ADDR_LOAD_PHASE: s_axi_rdata <= {31'd0, load_phase};" in text
     assert "            load_phase <= 1'b0;" in text
     # the binding: the membership core's cfg_load is driven by the register
@@ -1305,19 +1305,19 @@ def test_a_wide_job_master_can_actually_reach_its_high_address_bits() -> None:
     wide_sv = generate_scan_composition_top_sv(wide, platform_id="DPV1")
 
     # the narrow design decodes only the low register, exactly as before
-    assert "ADDR_INPUT_ADDRESS_LOW: input_address <= s_axi_wdata[31:0];" in narrow_sv
+    assert "ADDR_INPUT_ADDRESS_LOW: input_address <= write_data[31:0];" in narrow_sv
     assert "ADDR_INPUT_ADDRESS_HIGH" not in narrow_sv
     assert "OUTPUT_ADDRESS_HIGH" not in narrow_sv
 
     # the wide design splits the job read address across both halves
-    assert "ADDR_INPUT_ADDRESS_LOW: input_address[31:0] <= s_axi_wdata;" in wide_sv
-    assert "ADDR_INPUT_ADDRESS_HIGH: input_address[63:32] <= s_axi_wdata[31:0];" in wide_sv
+    assert "ADDR_INPUT_ADDRESS_LOW: input_address[31:0] <= write_data;" in wide_sv
+    assert "ADDR_INPUT_ADDRESS_HIGH: input_address[63:32] <= write_data[31:0];" in wide_sv
     assert "ADDR_INPUT_ADDRESS_HIGH: s_axi_rdata <= input_address[63:32];" in wide_sv
 
     # ...and every lane's WRITE address too, or a lane could only write low
     for lane in range(len(narrow.lanes)):
-        assert f"ADDR_LANE{lane}_OUTPUT_ADDRESS: lane_output_address_{lane}[31:0] <= s_axi_wdata;" in wide_sv
-        assert f"ADDR_LANE{lane}_OUTPUT_ADDRESS_HIGH: lane_output_address_{lane}[63:32] <= s_axi_wdata[31:0];" in wide_sv
+        assert f"ADDR_LANE{lane}_OUTPUT_ADDRESS: lane_output_address_{lane}[31:0] <= write_data;" in wide_sv
+        assert f"ADDR_LANE{lane}_OUTPUT_ADDRESS_HIGH: lane_output_address_{lane}[63:32] <= write_data[31:0];" in wide_sv
         assert f"ADDR_LANE{lane}_OUTPUT_ADDRESS_HIGH = 12'h" in wide_sv
 
 
@@ -1443,8 +1443,8 @@ def test_a_wide_address_reaches_the_handle_table_high_half() -> None:
     composition = _handle_table_composition().model_copy(update={"addr_width": 64})
     text = generate_scan_composition_top_sv(composition, platform_id="DPV1")
     assert "localparam [11:0] ADDR_HANDLE_BASE_HIGH = 12'h0DC;" in text
-    assert "ADDR_HANDLE_BASE_LOW: handle_base[31:0] <= s_axi_wdata;" in text
-    assert "ADDR_HANDLE_BASE_HIGH: handle_base[63:32] <= s_axi_wdata[31:0];" in text
+    assert "ADDR_HANDLE_BASE_LOW: handle_base[31:0] <= write_data;" in text
+    assert "ADDR_HANDLE_BASE_HIGH: handle_base[63:32] <= write_data[31:0];" in text
     assert "ADDR_HANDLE_BASE_HIGH: s_axi_rdata <= handle_base[63:32];" in text
     assert "        .ADDR_WIDTH(64)\n    ) handle_table (" in text
 
@@ -1455,7 +1455,7 @@ def test_install_and_free_are_pulses_not_levels() -> None:
     the host had moved the staging registers on to the next allocation."""
     text = generate_scan_composition_top_sv(_handle_table_composition(), platform_id="DPV1")
     assert "            handle_install <= 1'b0;\n            handle_free <= 1'b0;\n" in text
-    assert "ADDR_HANDLE_CONTROL: begin\n                        handle_install <= s_axi_wdata[0];\n" in text
+    assert "ADDR_HANDLE_CONTROL: begin\n                        handle_install <= write_data[0];\n" in text
 
 
 def test_the_handle_table_module_is_emitted_beside_the_top() -> None:
@@ -1627,10 +1627,10 @@ def test_a_config_register_replaces_the_literal_and_resets_to_it() -> None:
     assert "            chain_0_0_cfg_constant0 <= 32'd8766;\n" in sv
     assert "            sink_1_cfg_keep_constant <= 64'd300;\n" in sv
     # one word a register, two for the 64-bit one, each readable
-    assert "                    12'h400: front_unpack_cfg_field0_width[5:0] <= s_axi_wdata[5:0];\n" in sv
-    assert "                    12'h404: chain_0_0_cfg_constant0[31:0] <= s_axi_wdata[31:0];\n" in sv
-    assert "                    12'h408: sink_1_cfg_keep_constant[31:0] <= s_axi_wdata[31:0];\n" in sv
-    assert "                    12'h40C: sink_1_cfg_keep_constant[63:32] <= s_axi_wdata[31:0];\n" in sv
+    assert "                    12'h400: front_unpack_cfg_field0_width[5:0] <= write_data[5:0];\n" in sv
+    assert "                    12'h404: chain_0_0_cfg_constant0[31:0] <= write_data[31:0];\n" in sv
+    assert "                    12'h408: sink_1_cfg_keep_constant[31:0] <= write_data[31:0];\n" in sv
+    assert "                    12'h40C: sink_1_cfg_keep_constant[63:32] <= write_data[31:0];\n" in sv
     assert "                    12'h40C: s_axi_rdata <= sink_1_cfg_keep_constant[63:32];" in sv
     assert "                    12'h400: s_axi_rdata <= {26'd0, front_unpack_cfg_field0_width[5:0]};" in sv
     assert "lane_enable" not in sv
@@ -1661,7 +1661,7 @@ def test_lane_enable_gates_a_lane_out_of_the_job() -> None:
     assert "    reg [1:0] lane_enable;\n" in sv
     # every lane runs until a host says otherwise
     assert "            lane_enable <= {2{1'b1}};\n" in sv
-    assert "                    ADDR_LANE_ENABLE: lane_enable <= s_axi_wdata[1:0];\n" in sv
+    assert "                    ADDR_LANE_ENABLE: lane_enable <= write_data[1:0];\n" in sv
     assert "                    ADDR_LANE_ENABLE: s_axi_rdata <= {30'd0, lane_enable};" in sv
     for i in (0, 1):
         # a disabled lane takes no rows and does not stall the broadcast

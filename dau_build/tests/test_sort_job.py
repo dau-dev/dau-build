@@ -85,7 +85,7 @@ def test_a_64_bit_master_gets_the_high_half_of_a_handles_base() -> None:
     wide = generate_sort_job_top_sv(_job(addr_width=64), platform_id="DPV2")
 
     assert "ADDR_HANDLE_BASE_HIGH" not in narrow
-    assert "ADDR_HANDLE_BASE_HIGH: handle_base[63:32] <= s_axi_wdata[31:0];" in wide
+    assert "ADDR_HANDLE_BASE_HIGH: handle_base[63:32] <= write_data[31:0];" in wide
     assert "output wire [63:0] m_axi_r_araddr" in wide and "reg [63:0] table_base;" in wide
 
 
