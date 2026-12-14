@@ -28,6 +28,7 @@ import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType
+from typing import NamedTuple
 
 from ccflow import BaseModel
 from pydantic import ConfigDict, Field, field_serializer, field_validator
@@ -143,24 +144,90 @@ class Lane(BaseModel):
     would leave a second status pending after the writer is done;
     registry-aware composers (dau-core ScanCompositionSpec) reject that
     shape up front. On an error close-out the shell's pipeline_error_reset
-    resets the lane, clearing any mid-stream stage."""
+    resets the lane, clearing any mid-stream stage.
+
+    A lane may END IN A SPLIT instead of a sink: with ``branches`` its cores
+    are the trunk (an optional partition filter, then chain stages, possibly
+    none), and a stream broadcast hands every word leaving the trunk to
+    every branch, each a lane of its own shape. Each sink gets its own record
+    writer and lane register block, numbered lane by lane and depth-first
+    within a lane. A trunk's statuses are drained and latched like a fused
+    stage's: its errors, and its close when it ends a batch having passed
+    nothing on, reach every sink below it. Only a sink names a
+    ``count_port``."""
 
     model_config = ConfigDict(frozen=True)
 
     cores: tuple[CoreInstance, ...]
-    count_port: str
+    count_port: str | None = None
+    branches: tuple[Lane, ...] = ()
 
     @property
     def sink(self) -> CoreInstance:
+        if self.branches:
+            raise ScanCompositionError("a branched lane has one sink per branch")
         return self.cores[-1]
 
     @property
     def partition(self) -> CoreInstance | None:
-        return self.cores[0] if len(self.cores) > 1 and self.cores[0].lane_partition else None
+        if not self.cores or not self.cores[0].lane_partition:
+            return None
+        return self.cores[0] if len(self.cores) > 1 or self.branches else None
 
     @property
     def chain(self) -> tuple[CoreInstance, ...]:
-        return self.cores[1:-1] if self.partition is not None else self.cores[:-1]
+        stages = self.cores[1:] if self.partition is not None else self.cores
+        return stages if self.branches else stages[:-1]
+
+
+class _Split(NamedTuple):
+    """One branched segment of a lane, as the walker places it: its trunk
+    then a broadcast to its branches. ``feed`` is the (split, port) feeding
+    it, None at a lane's root; ``ancestors`` are the splits from the lane's
+    root down to and including this one."""
+
+    lane: int
+    segment: Lane
+    feed: tuple[int, int] | None
+    ancestors: tuple[int, ...]
+
+
+class _Window(NamedTuple):
+    """One sink and the lane register block its record writer backs."""
+
+    lane: int
+    segment: Lane
+    feed: tuple[int, int] | None
+    ancestors: tuple[int, ...]
+
+
+def _tree(composition: ScanComposition) -> tuple[tuple[_Split, ...], tuple[_Window, ...]]:
+    """Every split and every window of the composition: lane by lane, and
+    depth-first within a lane. A lane that does not branch is one window and
+    no split."""
+    splits: list[_Split] = []
+    windows: list[_Window] = []
+
+    def visit(lane: int, segment: Lane, feed: tuple[int, int] | None, ancestors: tuple[int, ...]) -> None:
+        if not segment.branches:
+            windows.append(_Window(lane, segment, feed, ancestors))
+            return
+        node = len(splits)
+        splits.append(_Split(lane, segment, feed, (*ancestors, node)))
+        for port, branch in enumerate(segment.branches):
+            visit(lane, branch, (node, port), (*ancestors, node))
+
+    for index, lane in enumerate(composition.lanes):
+        visit(index, lane, None, ())
+    return tuple(splits), tuple(windows)
+
+
+def _windows(composition: ScanComposition) -> tuple[_Window, ...]:
+    return _tree(composition)[1]
+
+
+def _tree_cores(lane: Lane) -> tuple[CoreInstance, ...]:
+    return (*lane.cores, *(core for branch in lane.branches for core in _tree_cores(branch)))
 
 
 class RegisterLayout(BaseModel):
@@ -344,8 +411,10 @@ def _validate_composition_shape(composition: ScanComposition) -> None:
     widths disagree."""
     if not composition.lanes:
         raise ScanCompositionError("a scan composition needs at least one lane")
-    if any(not lane.cores for lane in composition.lanes):
+    if any(not lane.cores and not lane.branches for lane in composition.lanes):
         raise ScanCompositionError("a lane needs at least one core")
+    if any(lane.branches for lane in composition.lanes):
+        _validate_branched_lanes(composition)
     if not 0 <= composition.handle_table_capacity <= MAX_HANDLE_TABLE_CAPACITY:
         raise ScanCompositionError(
             f"handle_table_capacity must be between 0 (no table) and {MAX_HANDLE_TABLE_CAPACITY}, got {composition.handle_table_capacity}"
@@ -364,7 +433,8 @@ def _validate_composition_shape(composition: ScanComposition) -> None:
     if composition.partitioner is not None:
         for lane in composition.lanes:
             if lane.partition is not None:
-                raise ScanCompositionError(f"lane sink {lane.sink.module!r} carries a partition filter but the scan already has a shared partitioner")
+                holder = f"branched lane {lane.partition.module!r}" if lane.branches else f"lane sink {lane.sink.module!r}"
+                raise ScanCompositionError(f"{holder} carries a partition filter but the scan already has a shared partitioner")
     # Two width surfaces: DATA_WIDTH (the burst reader's DDR read/stream
     # width, the memory-bandwidth knob) and the FEED width entering the
     # fan-out (the rows/cycle framing the dispatcher accepts). A front unpacker
@@ -504,12 +574,16 @@ def _validate_composition_shape(composition: ScanComposition) -> None:
                     f"front unpacker {composition.front_unpack.module!r} binds {key!r} to the reserved 'load_phase' symbol; only cfg_bypass may"
                 )
     _stray(composition.front_gearbox, allowed=False)
+    # a branched lane binds no load phase (_validate_branched_lanes): it is a
+    # loadless lane here
     for lane in composition.lanes:
+        if lane.branches:
+            continue
         _stray(lane.sink, allowed=False)
         _stray(lane.partition, allowed=False)
         for index, stage in enumerate(lane.chain):
             _stray(stage, allowed=index == 0)
-    load_lanes = sum(1 for lane in composition.lanes if lane.chain and _binds_load(lane.chain[0]))
+    load_lanes = sum(1 for lane in composition.lanes if not lane.branches and lane.chain and _binds_load(lane.chain[0]))
     if not load_lanes and _bypasses_load(composition.front_unpack):
         raise ScanCompositionError("the front unpacker binds cfg_bypass to 'load_phase', but no lane loads an image")
     if load_lanes:
@@ -531,6 +605,44 @@ def _validate_composition_shape(composition: ScanComposition) -> None:
                 )
 
 
+def _validate_branched_lanes(composition: ScanComposition) -> None:
+    """The shape a split can take: two or more branches, each a sink
+    segment or a further split behind a trunk of its own, with no partition
+    filter below a lane's root. A branched lane rides the 64-bit record
+    stream, and the lane enable and the config registers are addressed by
+    lane, so neither reaches into a tree; a LOAD image does not split."""
+    if composition.wide_lane:
+        raise ScanCompositionError("a wide lane does not branch")
+    if composition.lane_enable:
+        raise ScanCompositionError("the lane enable is one bit per lane; a composition with a branched lane takes none")
+
+    for core in (core for lane in composition.lanes for core in _tree_cores(lane)):
+        if core.config_registers:
+            raise ScanCompositionError(f"core {core.module!r} takes no config registers: a composition with a branched lane has none")
+
+    def check(segment: Lane, root: bool) -> None:
+        for core in segment.cores:
+            if "load_phase" in core.config.values():
+                raise ScanCompositionError(f"core {core.module!r} binds 'load_phase' in a branched lane; a LOAD image does not split")
+        if not root and segment.cores and segment.cores[0].lane_partition:
+            raise ScanCompositionError(f"branch core {segment.cores[0].module!r} is a partition filter; only a lane's own trunk takes one")
+        if not segment.branches:
+            if not segment.cores or not segment.count_port:
+                raise ScanCompositionError("a branch ends in a sink that names its count port, or splits again")
+            return
+        if segment.count_port is not None:
+            raise ScanCompositionError("a branched segment has no sink, so it names no count port")
+        if len(segment.branches) < 2:
+            raise ScanCompositionError("a split needs at least two branches")
+        if not root and not segment.cores:
+            raise ScanCompositionError("a branch that splits again needs a trunk of its own")
+        for branch in segment.branches:
+            check(branch, root=False)
+
+    for lane in composition.lanes:
+        check(lane, root=True)
+
+
 _SIZED_LITERAL = re.compile(r"(\d+)'[bdh][0-9a-fA-F_]+")
 # the debug words the top decodes at the end of its window
 _DEBUG_REGISTER_BASE = 0xFC0
@@ -542,7 +654,11 @@ def _config_register_instances(composition: ScanComposition) -> list[tuple[str, 
     instances: list[tuple[str, CoreInstance]] = []
     if composition.front_unpack is not None:
         instances.append(("front_unpack", composition.front_unpack))
+    # no lane core carries a config register beside a branched lane
+    # (_validate_branched_lanes), so here every lane is one window
     for i, lane in enumerate(composition.lanes):
+        if lane.branches:
+            continue
         if lane.partition is not None:
             instances.append((f"partition_{i}", lane.partition))
         instances.extend((f"chain_{i}_{j}", stage) for j, stage in enumerate(lane.chain))
@@ -576,7 +692,7 @@ def _validate_config_registers(composition: ScanComposition) -> None:
     for core in (composition.partitioner, composition.front_gearbox):
         if core is not None and core.config_registers:
             raise ScanCompositionError(f"core {core.module!r} takes no config registers: only the front unpack and lane cores do")
-    floor = composition.registers.lane_register(len(composition.lanes), 0)
+    floor = composition.registers.lane_register(len(_windows(composition)), 0)
     taken: dict[int, str] = {}
     for instance, core in _config_register_instances(composition):
         for port, offset in core.config_registers.items():
@@ -937,68 +1053,71 @@ def _wide_direct(composition: ScanComposition) -> bool:
     return composition.wide_lane and len(composition.lanes) == 1
 
 
-def _lane_front_sv(composition: ScanComposition, i: int, *, clk: str = "s_axi_aclk") -> str:
+def _lane_front_sv(composition: ScanComposition, i: int, *, clk: str = "s_axi_aclk", tag: str | None = None) -> str:
     """The lane front for lane ``i``: tap the shared partitioner's per-lane
     stream, tap the broadcast directly (filterless lane), or instantiate the
-    lane's partition filter off the broadcast."""
+    lane's partition filter off the broadcast. ``tag`` suffixes the wires it
+    drives: the lane's window, or for a branched lane its root split
+    (``n<split>``)."""
     lane = composition.lanes[i]
+    t = str(i) if tag is None else tag
     # a disabled lane takes nothing and holds nothing back: its tap reads
     # ready, so the lanes that run are not stalled by it
     lane_on = _lane_on(composition, i)
     on, off = (f" && {lane_on}", f" || !{lane_on}") if lane_on else ("", "")
     if composition.wide_lane and len(composition.lanes) == 1:
         _, src = _wide_lane_source(composition)
-        return f"""    assign filt_out_valid_{i} = {src}_valid{on};
-    assign {src}_ready = filt_out_ready_{i}{off};
-    assign filt_out_data_{i} = {src}_data;
-    assign filt_out_last_{i} = {src}_last;
-    assign filt_status_valid_{i} = 1'b0;
-    assign filt_status_ready_{i} = 1'b0;
-    assign filt_status_error_{i} = 1'b0;
-    assign filt_status_error_code_{i} = 8'd0;
+        return f"""    assign filt_out_valid_{t} = {src}_valid{on};
+    assign {src}_ready = filt_out_ready_{t}{off};
+    assign filt_out_data_{t} = {src}_data;
+    assign filt_out_last_{t} = {src}_last;
+    assign filt_status_valid_{t} = 1'b0;
+    assign filt_status_ready_{t} = 1'b0;
+    assign filt_status_error_{t} = 1'b0;
+    assign filt_status_error_code_{t} = 8'd0;
 """
     if composition.partitioner is not None:
-        return f"""    assign filt_out_valid_{i} = part_out_valid[{i}];
-    assign part_out_ready[{i}] = filt_out_ready_{i};
-    assign filt_out_data_{i} = part_out_data[{64 * (i + 1) - 1}:{64 * i}];
-    assign filt_out_last_{i} = part_out_last[{i}];
-    assign filt_status_valid_{i} = part_status_valid[{i}];
-    assign filt_status_error_{i} = part_status_error[{i}];
-    assign filt_status_error_code_{i} = part_status_error_code[{8 * (i + 1) - 1}:{8 * i}];
-    assign part_status_ready[{i}] = filt_status_ready_{i};
+        return f"""    assign filt_out_valid_{t} = part_out_valid[{i}];
+    assign part_out_ready[{i}] = filt_out_ready_{t};
+    assign filt_out_data_{t} = part_out_data[{64 * (i + 1) - 1}:{64 * i}];
+    assign filt_out_last_{t} = part_out_last[{i}];
+    assign filt_status_valid_{t} = part_status_valid[{i}];
+    assign filt_status_error_{t} = part_status_error[{i}];
+    assign filt_status_error_code_{t} = part_status_error_code[{8 * (i + 1) - 1}:{8 * i}];
+    assign part_status_ready[{i}] = filt_status_ready_{t};
 """
     if lane.partition is None:
-        return f"""    assign filt_out_valid_{i} = bcast_valid[{i}]{on};
-    assign bcast_ready[{i}] = filt_out_ready_{i}{off};
-    assign filt_out_data_{i} = bcast_data;
-    assign filt_out_last_{i} = bcast_last;
-    assign filt_status_valid_{i} = 1'b0;
-    assign filt_status_error_{i} = 1'b0;
-    assign filt_status_error_code_{i} = 8'd0;
+        return f"""    assign filt_out_valid_{t} = bcast_valid[{i}]{on};
+    assign bcast_ready[{i}] = filt_out_ready_{t}{off};
+    assign filt_out_data_{t} = bcast_data;
+    assign filt_out_last_{t} = bcast_last;
+    assign filt_status_valid_{t} = 1'b0;
+    assign filt_status_error_{t} = 1'b0;
+    assign filt_status_error_code_{t} = 8'd0;
 """
     gate = (
-        f"""    wire partition_ready_{i};
-    assign bcast_ready[{i}] = partition_ready_{i}{off};
+        f"""    wire partition_ready_{t};
+    assign bcast_ready[{i}] = partition_ready_{t}{off};
 """
         if lane_on
         else ""
     )
-    partition_ready = f"partition_ready_{i}" if lane_on else f"bcast_ready[{i}]"
-    return f"""{gate}    {lane.partition.module}{_core_param_override_sv(lane.partition)} partition_{i} (
+    partition_ready = f"partition_ready_{t}" if lane_on else f"bcast_ready[{i}]"
+    return f"""{gate}    {lane.partition.module}{_core_param_override_sv(lane.partition)} partition_{t} (
         .clk({clk}),
         .rst(lane_rst),
-{_core_config_binds_sv(lane.partition, f"partition_{i}")}        .input_valid(bcast_valid[{i}]{on}),
+{_core_config_binds_sv(lane.partition, f"partition_{t}")}        .input_valid(bcast_valid[{i}]{on}),
         .input_ready({partition_ready}),
         .input_data(bcast_data),
         .input_last(bcast_last),
-        .output_valid(filt_out_valid_{i}),
-        .output_ready(filt_out_ready_{i}),
-        .output_data(filt_out_data_{i}),
-        .output_last(filt_out_last_{i}),
-        .status_valid(filt_status_valid_{i}),
-        .status_ready(filt_status_ready_{i}),
-        .status_error(filt_status_error_{i}),
-        .status_error_code(filt_status_error_code_{i})
+        .output_valid(filt_out_valid_{t}),
+        .output_ready(filt_out_ready_{t}),
+        .output_data(filt_out_data_{t}),
+        .output_last(filt_out_last_{t}),
+        .status_valid(filt_status_valid_{t}),
+        .status_ready(filt_status_ready_{t}),
+        .status_error(filt_status_error_{t}),
+        .status_error_code(filt_status_error_code_{t})
     );
 """
 
@@ -1015,8 +1134,8 @@ def _fused_chain_status_glue_sv(composition: ScanComposition, i: int, draining: 
     swallowed; the latch clears on the job-start pulse the register block
     already drives (``job_start``), making the protocol multi-job safe.
     Silent stages keep the ordinary upstream-first mux beneath the latch."""
-    lane = composition.lanes[i]
-    front_filtered = not composition.wide_lane and (lane.partition is not None or composition.partitioner is not None)
+    lane = _windows(composition)[i].segment
+    front_filtered = _front_filtered(composition, i)
     silent = [j for j in range(len(lane.chain)) if j not in draining]
     stems = (["filt"] if front_filtered else []) + [f"chain{j}" for j in silent]
 
@@ -1121,9 +1240,9 @@ def _lane_status_glue_sv(
     wins) over the core status; a chained lane muxes every stage's status
     upstream-first (the most upstream pending status wins, and each stage's
     ready fires only when nothing upstream of it is pending)."""
-    lane = composition.lanes[i]
+    lane = _windows(composition)[i].segment
+    front_filtered = _front_filtered(composition, i)
     if lane.chain:
-        front_filtered = not composition.wide_lane and (lane.partition is not None or composition.partitioner is not None)
         # the FUSED-CHAIN protocol: a chain stage that closes out on success is
         # terminal-shaped fused mid-lane (as-of join, grouped aggregator). Its
         # status is drained every batch (accepted the cycle it is raised, so it
@@ -1153,7 +1272,7 @@ def _lane_status_glue_sv(
         gate = "".join(f" && !{name}_status_valid_{i}" for name in upstream)
         lines.append(f"    assign sink_status_ready_{i} = unit_status_ready_{i}{gate};")
         return "\n".join(lines) + "\n"
-    if lane.partition is None and composition.partitioner is None:
+    if not front_filtered:
         return f"""    assign unit_status_valid_{i} = sink_status_valid_{i};
     assign unit_status_error_{i} = sink_status_error_{i};
     assign unit_status_error_code_{i} = sink_status_error_code_{i};
@@ -1167,10 +1286,27 @@ def _lane_status_glue_sv(
 """
 
 
+def _front_filtered(composition: ScanComposition, i: int) -> bool:
+    """Whether window ``i``'s front carries a status its glue muxes in: a
+    partition filter or the shared partitioner ahead of a linear lane, or
+    the latched status of the splits above a branch (``_split_tap_sv``)."""
+    window = _windows(composition)[i]
+    if window.feed is not None:
+        return True
+    return not composition.wide_lane and (window.segment.partition is not None or composition.partitioner is not None)
+
+
 def _lane_chain_wire_decls_sv(composition: ScanComposition, i: int) -> str:
     """Per-chain-stage wire declarations for lane ``i`` (empty for a
     chainless lane, keeping the chainless emission byte-identical)."""
     stream_width = _wide_lane_source(composition)[0] if composition.wide_lane else 64
+    return _chain_wire_decls_sv(len(_windows(composition)[i].segment.chain), str(i), stream_width)
+
+
+def _chain_wire_decls_sv(stages: int, tag: str, stream_width: int = 64) -> str:
+    """The stream and status wires of ``stages`` chain stages, suffixed
+    ``tag``."""
+    i = tag
     return "".join(
         f"""    wire chain{j}_out_valid_{i};
     wire chain{j}_out_ready_{i};
@@ -1181,7 +1317,7 @@ def _lane_chain_wire_decls_sv(composition: ScanComposition, i: int) -> str:
     wire chain{j}_status_error_{i};
     wire [7:0] chain{j}_status_error_code_{i};
 """
-        for j in range(len(composition.lanes[i].chain))
+        for j in range(stages)
     )
 
 
@@ -1190,7 +1326,7 @@ def _lane_wire_decls_sv(composition: ScanComposition) -> str:
     status glue, writer, and the latched count register)."""
     addr_width = composition.addr_width
     stream_width = _wide_lane_source(composition)[0] if composition.wide_lane else 64
-    return "\n".join(
+    windows = "\n".join(
         f"""    wire filt_out_valid_{i};
     wire filt_out_ready_{i};
     wire [{stream_width - 1}:0] filt_out_data_{i};
@@ -1228,13 +1364,35 @@ def _lane_wire_decls_sv(composition: ScanComposition) -> str:
     wire wr_bvalid_{i};
     wire wr_bready_{i};
     reg [63:0] lane_bar_count_{i};"""
-        for i in range(len(composition.lanes))
+        for i in range(len(_windows(composition)))
     )
+    splits = _tree(composition)[0]
+    if not splits:
+        return windows
+    return windows + "".join(f"\n{_split_wire_decls_sv(split, node)}" for node, split in enumerate(splits))
+
+
+def _split_wire_decls_sv(split: _Split, node: int) -> str:
+    """A split's wires: its trunk's input (``filt_*_n<node>``), trunk
+    stages and broadcast outputs."""
+    outputs = len(split.segment.branches)
+    return f"""    wire filt_out_valid_n{node};
+    wire filt_out_ready_n{node};
+    wire [63:0] filt_out_data_n{node};
+    wire filt_out_last_n{node};
+    wire filt_status_valid_n{node};
+    wire filt_status_ready_n{node};
+    wire filt_status_error_n{node};
+    wire [7:0] filt_status_error_code_n{node};
+{_chain_wire_decls_sv(len(split.segment.chain), f"n{node}")}    wire [{outputs - 1}:0] split_valid_{node};
+    wire [{outputs - 1}:0] split_ready_{node};
+    wire [63:0] split_data_{node};
+    wire split_last_{node};"""
 
 
 def _wr_flat_decls_sv(composition: ScanComposition) -> str:
     """The flattened per-lane write-channel bundles toward the write mux."""
-    num_lanes = len(composition.lanes)
+    num_lanes = len(_windows(composition))
     addr_width = composition.addr_width
     return f"""    wire [1:0] wr_bresp;
     wire [{num_lanes * addr_width - 1}:0] wr_awaddr_flat;
@@ -1263,7 +1421,7 @@ def _lane_flat_assigns_sv(composition: ScanComposition) -> str:
     assign wr_wready_{i} = wr_wready_flat[{i}];
     assign wr_bvalid_{i} = wr_bvalid_flat[{i}];
     assign wr_bready_flat[{i}] = wr_bready_{i};"""
-        for i in range(len(composition.lanes))
+        for i in range(len(_windows(composition)))
     )
 
 
@@ -1271,14 +1429,21 @@ def _lane_chain_sv(composition: ScanComposition, i: int, *, clk: str) -> str:
     """The ordered chain-stage instances for lane ``i``, each consuming the
     previous stage's row stream (empty for a chainless lane, keeping the
     chainless emission byte-identical)."""
+    return _chain_sv(_windows(composition)[i].segment.chain, str(i), clk=clk)
+
+
+def _chain_sv(stages: Sequence[CoreInstance], tag: str, *, clk: str, instance: str = "chain") -> str:
+    """``stages`` in order, the first reading ``filt_out_*_<tag>``, each
+    instance named ``<instance>_<tag>_<position>``."""
+    i = tag
     parts = []
-    for j, stage in enumerate(composition.lanes[i].chain):
+    for j, stage in enumerate(stages):
         upstream = "filt_out" if j == 0 else f"chain{j - 1}_out"
         parts.append(
-            f"""    {stage.module}{_core_param_override_sv(stage)} chain_{i}_{j} (
+            f"""    {stage.module}{_core_param_override_sv(stage)} {instance}_{i}_{j} (
         .clk({clk}),
         .rst(lane_rst),
-{_core_config_binds_sv(stage, f"chain_{i}_{j}")}        .input_valid({upstream}_valid_{i}),
+{_core_config_binds_sv(stage, f"{instance}_{i}_{j}")}        .input_valid({upstream}_valid_{i}),
         .input_ready({upstream}_ready_{i}),
         .input_data({upstream}_data_{i}),
         .input_last({upstream}_last_{i}),
@@ -1300,21 +1465,24 @@ def _lane_chain_sv(composition: ScanComposition, i: int, *, clk: str) -> str:
 def _lane_sink_upstream(composition: ScanComposition, i: int) -> str:
     """The stream-wire prefix feeding lane ``i``'s terminal core: the lane
     front directly, or the last chain stage."""
-    chain = composition.lanes[i].chain
+    chain = _windows(composition)[i].segment.chain
     return "filt_out" if not chain else f"chain{len(chain) - 1}_out"
 
 
 def _lane_units_sv(composition: ScanComposition, *, clk: str, writer_rst: str, start: str = "job_start") -> str:
     """Every lane unit: front (partitioner tap / broadcast tap / partition
-    filter), chain stages, operator core, status glue, and record writer."""
+    filter), chain stages, operator core, status glue, and record writer.
+    A branched lane places its splits first, then a unit per sink fed by
+    its split."""
     addr_width = composition.addr_width
     burst_beats = composition.burst_beats
-    return "\n\n".join(
-        f"""{_lane_front_sv(composition, i, clk=clk)}
-{_lane_chain_sv(composition, i, clk=clk)}    {composition.lanes[i].sink.module}{_core_param_override_sv(composition.lanes[i].sink)} sink_{i} (
+    splits, windows = _tree(composition)
+    units = "\n\n".join(
+        f"""{_window_front_sv(composition, i, clk=clk)}
+{_lane_chain_sv(composition, i, clk=clk)}    {windows[i].segment.sink.module}{_core_param_override_sv(windows[i].segment.sink)} sink_{i} (
         .clk({clk}),
         .rst(lane_rst),
-{_core_config_binds_sv(composition.lanes[i].sink, f"sink_{i}")}        .input_valid({_lane_sink_upstream(composition, i)}_valid_{i}),
+{_core_config_binds_sv(windows[i].segment.sink, f"sink_{i}")}        .input_valid({_lane_sink_upstream(composition, i)}_valid_{i}),
         .input_ready({_lane_sink_upstream(composition, i)}_ready_{i}),
         .input_data({_lane_sink_upstream(composition, i)}_data_{i}),
         .input_last({_lane_sink_upstream(composition, i)}_last_{i}),
@@ -1326,7 +1494,7 @@ def _lane_units_sv(composition: ScanComposition, *, clk: str, writer_rst: str, s
         .status_ready(sink_status_ready_{i}),
         .status_error(sink_status_error_{i}),
         .status_error_code(sink_status_error_code_{i}),
-        .{composition.lanes[i].count_port}(sink_bar_count_{i})
+        .{windows[i].segment.count_port}(sink_bar_count_{i})
     );
 
 {_lane_status_glue_sv(composition, i, clk=clk, rst=writer_rst, start=start)}
@@ -1366,8 +1534,142 @@ def _lane_units_sv(composition: ScanComposition, *, clk: str, writer_rst: str, s
         .status_error(unit_status_error_{i}),
         .status_error_code(unit_status_error_code_{i})
     );"""
-        for i in range(len(composition.lanes))
+        for i in range(len(windows))
     )
+    if not splits:
+        return units
+    placed = "\n\n".join(_split_unit_sv(composition, node, clk=clk, rst=writer_rst, start=start) for node in range(len(splits)))
+    return f"{placed}\n\n{units}"
+
+
+def _window_front_sv(composition: ScanComposition, i: int, *, clk: str) -> str:
+    """Window ``i``'s front: its lane's front for a lane that does not
+    branch, else its port of the split above it (``_split_tap_sv``)."""
+    window = _windows(composition)[i]
+    if window.feed is None:
+        return _lane_front_sv(composition, window.lane, clk=clk, tag=str(i))
+    return _split_tap_sv(window.feed, str(i), window.ancestors)
+
+
+def _split_tap_sv(feed: tuple[int, int], tag: str, ancestors: Sequence[int]) -> str:
+    """A branch's front: its port of the broadcast above it, and as its
+    front status the latched status of every split above it, the lane's
+    root first. A branch ahead of it never sees what it does not pass on,
+    so an error or an empty close there is the branch's close too."""
+    node, port = feed
+    error = " || ".join(f"split_err_{split}" for split in ancestors)
+    code = "8'd0"
+    for split in reversed(ancestors):
+        code = f"split_err_{split} ? split_err_code_{split} : {code}"
+    closing = " || ".join(f"split_close_{split}" for split in ancestors)
+    return f"""    assign filt_out_valid_{tag} = split_valid_{node}[{port}];
+    assign split_ready_{node}[{port}] = filt_out_ready_{tag};
+    assign filt_out_data_{tag} = split_data_{node};
+    assign filt_out_last_{tag} = split_last_{node};
+    assign filt_status_valid_{tag} = {error} || {closing};
+    assign filt_status_error_{tag} = {error};
+    assign filt_status_error_code_{tag} = {code};
+"""
+
+
+def _split_unit_sv(composition: ScanComposition, node: int, *, clk: str, rst: str, start: str) -> str:
+    """One split: its front (the lane's front at a lane's root, else its
+    port of the split above it), its trunk, the status latch over both and
+    the stream broadcast to its branches.
+
+    Every trunk status is drained the cycle it is raised, as a fused stage's
+    is (``_fused_chain_status_glue_sv``): its error latches into
+    ``split_err``, and a stage that closes a batch having passed nothing on
+    raises ``split_close``, because nothing below it will see the batch
+    end. Both hold until the next job starts and reach every sink below
+    the split through its front status. The broadcast hands each word to
+    every branch and takes the next once all have it."""
+    split = _tree(composition)[0][node]
+    tag = f"n{node}"
+    stages = split.segment.chain
+    if split.feed is None:
+        front = _lane_front_sv(composition, split.lane, clk=clk, tag=tag)
+        stems = ["filt"] if not composition.wide_lane and (split.segment.partition is not None or composition.partitioner is not None) else []
+        if not stems:
+            front += f"    assign filt_status_ready_{tag} = 1'b0;\n"
+    else:
+        parent, port = split.feed
+        front = f"""    assign filt_out_valid_{tag} = split_valid_{parent}[{port}];
+    assign split_ready_{parent}[{port}] = filt_out_ready_{tag};
+    assign filt_out_data_{tag} = split_data_{parent};
+    assign filt_out_last_{tag} = split_last_{parent};
+    assign filt_status_valid_{tag} = 1'b0;
+    assign filt_status_ready_{tag} = 1'b0;
+    assign filt_status_error_{tag} = 1'b0;
+    assign filt_status_error_code_{tag} = 8'd0;
+"""
+        stems = []
+    stems += [f"chain{j}" for j in range(len(stages))]
+    lines = []
+    if stems:
+        raising = " || ".join(f"({stem}_status_valid_{tag} && {stem}_status_error_{tag})" for stem in stems)
+        lines += [
+            f"    reg split_err_{node};",
+            f"    reg [7:0] split_err_code_{node};",
+            f"    always @(posedge {clk}) begin",
+            f"        if ({rst}) begin",
+            f"            split_err_{node} <= 1'b0;",
+            f"            split_err_code_{node} <= 8'd0;",
+            f"        end else if (!split_err_{node} && ({raising})) begin",
+            f"            split_err_{node} <= 1'b1;",
+        ]
+        for index, stem in enumerate(stems):
+            keyword = "if" if index == 0 else "else if"
+            lines += [
+                f"            {keyword} ({stem}_status_valid_{tag} && {stem}_status_error_{tag}) begin",
+                f"                split_err_code_{node} <= {stem}_status_error_code_{tag};",
+                "            end",
+            ]
+        lines += [
+            f"        end else if ({start}) begin",
+            f"            split_err_{node} <= 1'b0;",
+            f"            split_err_code_{node} <= 8'd0;",
+            "        end",
+            "    end",
+        ]
+        for stem in stems:
+            lines += [f"    assign {stem}_status_ready_{tag} = 1'b1;", f"    reg saw_out_{tag}_{stem};", f"    reg empty_close_{tag}_{stem};"]
+        lines += [f"    always @(posedge {clk}) begin", f"        if ({rst} || {start}) begin"]
+        for stem in stems:
+            lines += [f"            saw_out_{tag}_{stem} <= 1'b0;", f"            empty_close_{tag}_{stem} <= 1'b0;"]
+        lines.append("        end else begin")
+        for stem in stems:
+            fire = f"{stem}_out_valid_{tag} && {stem}_out_ready_{tag}"
+            lines += [
+                f"            if ({fire}) begin",
+                f"                saw_out_{tag}_{stem} <= 1'b1;",
+                "            end",
+                f"            if ({stem}_status_valid_{tag} && !{stem}_status_error_{tag} && !saw_out_{tag}_{stem} && !({fire})) begin",
+                f"                empty_close_{tag}_{stem} <= 1'b1;",
+                "            end",
+            ]
+        lines += ["        end", "    end"]
+        lines.append(f"    wire split_close_{node} = {' || '.join(f'empty_close_{tag}_{stem}' for stem in stems)};")
+    else:
+        lines += [f"    wire split_err_{node} = 1'b0;", f"    wire [7:0] split_err_code_{node} = 8'd0;", f"    wire split_close_{node} = 1'b0;"]
+    last = f"chain{len(stages) - 1}_out" if stages else "filt_out"
+    broadcast = f"""    dau_stream_broadcast #(
+        .NUM_OUTPUTS({len(split.segment.branches)})
+    ) split_{node} (
+        .clk({clk}),
+        .rst(lane_rst),
+        .input_valid({last}_valid_{tag}),
+        .input_ready({last}_ready_{tag}),
+        .input_data({last}_data_{tag}),
+        .input_last({last}_last_{tag}),
+        .output_valid(split_valid_{node}),
+        .output_ready(split_ready_{node}),
+        .output_data(split_data_{node}),
+        .output_last(split_last_{node})
+    );"""
+    return f"""{front}
+{_chain_sv(stages, tag, clk=clk, instance="trunk")}{chr(10).join(lines)}
+{broadcast}"""
 
 
 def _fanout_sv(composition: ScanComposition, *, clk: str, stream_prefix: str = "scan") -> tuple[str, str]:
@@ -1459,7 +1761,7 @@ def _uses_load_phase(composition: ScanComposition) -> bool:
     if composition.front_gearbox is not None:
         cores.append(composition.front_gearbox)
     for lane in composition.lanes:
-        cores.extend(lane.cores)
+        cores.extend(_tree_cores(lane))
     return any(value == "load_phase" for core in cores for value in core.config.values())
 
 
@@ -1924,7 +2226,7 @@ def _writer_error_priority_sv(composition: ScanComposition, *, error: str, error
         f"""            end else if (writer_error_{i}{f" && {_lane_on(composition, i)}" if composition.lane_enable else ""}) begin
                 {error} = 1'b1;
                 {error_code} = writer_error_code_{i};"""
-        for i in range(len(composition.lanes))
+        for i in range(len(_windows(composition)))
     )
 
 
@@ -1944,7 +2246,11 @@ def _validate_against_sources(composition: ScanComposition, sources: Sequence[Pa
         cores.append((composition.front_gearbox, None))
     if composition.partitioner is not None:
         cores.append((composition.partitioner, None))
-    for lane in composition.lanes:
+    splits, windows = _tree(composition)
+    for split in splits:
+        cores.extend((core, None) for core in split.segment.cores)
+    for window in windows:
+        lane = window.segment
         if lane.partition is not None:
             cores.append((lane.partition, None))
         for stage in lane.chain:
@@ -2015,7 +2321,9 @@ def generate_scan_composition_top_sv(
     # 64, or the split M_AXI_R + M_AXI_W when widened
     associated_busif = "S_AXI:M_AXI" if data_width == 64 else "S_AXI:M_AXI_R:M_AXI_W"
     module_name = composition.module_name
-    num_lanes = len(composition.lanes)
+    # a lane register block and a record writer per sink: one per lane
+    # unless a lane branches
+    num_lanes = len(_windows(composition))
     lanes = range(num_lanes)
     lane_localparams = "\n".join(
         f"    localparam [11:0] ADDR_LANE{i}_OUTPUT_ADDRESS = 12'h{regs.lane_register(i, regs.lane_output_address_low):03X};\n"
@@ -2478,7 +2786,7 @@ def generate_scan_composition_sim_sv(
         raise ScanCompositionError(f"the composition sim harness is 64-bit; data_width={data_width} is a shell-top/silicon path only")
     if composition.lane_enable or _config_registers(composition):
         raise ScanCompositionError("the composition sim harness has no register aperture, so it takes no lane enable or config registers")
-    num_lanes = len(composition.lanes)
+    num_lanes = len(_windows(composition))
     lanes = range(num_lanes)
     name = module_name if module_name is not None else f"{composition.module_name}_sim"
     merged_config_inputs = dict(config_inputs or {})
