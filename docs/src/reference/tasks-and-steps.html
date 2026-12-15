@@ -256,8 +256,8 @@ Required: <code class="docutils literal notranslate"><span class="pre">model.cor
 <code class="docutils literal notranslate"><span class="pre">&lt;output_root&gt;/&lt;core</span> <span class="pre">name&gt;-cocotb-results.xml</span></code>. The result line gives the core,
 the test case or <code class="docutils literal notranslate"><span class="pre">all</span></code>, pass and fail counts and, with waves, the waveform
 path. A failing bench or a test case that matches no test fails the task.</p>
-<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>dau-build<span class="w"> </span><span class="nv">task</span><span class="o">=</span>tasks/sim/bench<span class="w"> </span>model.core<span class="o">=</span>/dau-core/time-bucket-key<span class="w"> </span><span class="se">\</span>
-<span class="w">  </span>model.output_root<span class="o">=</span>./bench<span class="w"> </span>model.testcase<span class="o">=</span>bucket_key_matches_golden<span class="w"> </span>model.waves<span class="o">=</span><span class="nb">true</span>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>dau-build<span class="w"> </span><span class="nv">task</span><span class="o">=</span>tasks/sim/bench<span class="w"> </span>model.core<span class="o">=</span>/dau-core/int32-predicate-filter<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>model.output_root<span class="o">=</span>./bench<span class="w"> </span>model.testcase<span class="o">=</span>filter_or_is_union<span class="w"> </span>model.waves<span class="o">=</span><span class="nb">true</span>
 </pre></div>
 </div>
 <p>Mode: <strong>run</strong>.</p>

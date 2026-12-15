@@ -68,8 +68,8 @@ the test case or `all`, pass and fail counts and, with waves, the waveform
 path. A failing bench or a test case that matches no test fails the task.
 
 ```bash
-dau-build task=tasks/sim/bench model.core=/dau-core/time-bucket-key \
-  model.output_root=./bench model.testcase=bucket_key_matches_golden model.waves=true
+dau-build task=tasks/sim/bench model.core=/dau-core/int32-predicate-filter \
+  model.output_root=./bench model.testcase=filter_or_is_union model.waves=true
 ```
 
 Mode: **run**.
