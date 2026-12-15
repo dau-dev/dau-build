@@ -12,7 +12,7 @@ from dau_build.core_bench import CoreBenchTask
 
 pytest.importorskip("dau_core", reason="dau-core not installed (registry unavailable)")
 
-_TIME_BUCKET_KEY = "/dau-core/time-bucket-key"
+_PREDICATE_FILTER = "/dau-core/int32-predicate-filter"
 
 
 def test_a_core_without_a_bench_is_refused(tmp_path: Path) -> None:
@@ -25,7 +25,7 @@ def test_a_core_without_a_bench_is_refused(tmp_path: Path) -> None:
 
 def test_an_unknown_parameter_is_refused(tmp_path: Path) -> None:
     with pytest.raises(BuildStepError, match=r"declares no parameter \['NOPE'\]"):
-        CoreBenchTask(core=_TIME_BUCKET_KEY, output_root=tmp_path, parameters={"NOPE": 4})(NullContext())
+        CoreBenchTask(core=_PREDICATE_FILTER, output_root=tmp_path, parameters={"NOPE": 4})(NullContext())
 
 
 @requires_cocotb_verilator
@@ -38,18 +38,18 @@ def test_one_testcase_runs_and_keeps_its_waveform(tmp_path: Path) -> None:
     result = compose_config(
         [
             "task=tasks/sim/bench",
-            f"model.core={_TIME_BUCKET_KEY}",
+            f"model.core={_PREDICATE_FILTER}",
             f"model.output_root={tmp_path}",
-            "model.testcase=bucket_key_matches_golden",
+            "model.testcase=filter_or_is_union",
             "model.waves=true",
         ]
     )
     outcome = cfg_run(result.cfg)
 
-    waveform = tmp_path / "time-bucket-key" / "dump.vcd"
+    waveform = tmp_path / "int32-predicate-filter" / "dump.vcd"
     assert outcome.message == (
-        f"dau-build-core-bench\tcore=time-bucket-key testcase=bucket_key_matches_golden passed=1 failed=0 waveform={waveform} status=passed"
+        f"dau-build-core-bench\tcore=int32-predicate-filter testcase=filter_or_is_union passed=1 failed=0 waveform={waveform} status=passed"
     )
     assert waveform.stat().st_size > 0
-    names = [case.get("name") for case in ET.parse(tmp_path / "time-bucket-key-cocotb-results.xml").iter("testcase")]
-    assert names == ["bucket_key_matches_golden"]
+    names = [case.get("name") for case in ET.parse(tmp_path / "int32-predicate-filter-cocotb-results.xml").iter("testcase")]
+    assert names == ["filter_or_is_union"]
