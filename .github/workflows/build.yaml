@@ -41,6 +41,11 @@ jobs:
       - name: Install dependencies
         run: make develop
 
+      - name: Install dau siblings from main
+        # pull requests and main test against the siblings' main; tags build against the released floors
+        run: uv pip install "dau-sim @ git+https://github.com/dau-dev/dau-sim.git@main"
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
       - name: Install synthesis tools (yosys + yosys-slang)
         run: |
           gh release download v0.0.13 --repo dau-dev/tools --pattern 'yosys_*.deb' --pattern 'yosys-slang_*.deb' --dir /tmp/tools
