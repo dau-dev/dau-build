@@ -80,14 +80,15 @@ class MmJobShellRequest(BaseModel):
 class MmDdrJobShellRequest(BaseModel):
     """Inputs for generating the DDR-staged MM job shell project: the MM
     job shell with the block RAM staging replaced by the memory controller
-    (MIG, configured from a caller-supplied .prj) shared between the XDMA
-    memory path and the job top's AXI4 master. The target board is the
-    composed ``platform`` (required); its memory tier states the addressed
-    DDR size and the name the MIG project is vendored under, and
-    ``mig_prj`` is where the caller keeps that project file. The register
-    aperture is unchanged; the XADC feeds the controller's temperature
-    compensation and is host-readable in the upper half of the AXI-Lite
-    BAR."""
+    shared between the XDMA memory path and the job top's AXI4 master. The
+    target board is the composed ``platform`` (required); its memory tier
+    states the addressed DDR size and its controller. A 7-series tier names
+    the MIG project it is vendored under, and ``mig_prj`` is where the
+    caller keeps that project file; there the XADC feeds the controller's
+    temperature compensation and is host-readable in the upper half of the
+    AXI-Lite BAR. An UltraScale tier carries its ``ddr4`` controller
+    configuration and needs no project file. The register aperture is the
+    same either way."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -95,7 +96,7 @@ class MmDdrJobShellRequest(BaseModel):
     hdl_sources: tuple[Path, ...]
     generated_sources: tuple[tuple[str, str], ...]
     top_module: str
-    mig_prj: Path
+    mig_prj: Path | None = None
     platform: PlatformDefinition
     part: str | None = None
     register_window_offset: int = 0x0000_1000
@@ -117,9 +118,16 @@ class MmDdrJobShellRequest(BaseModel):
         return self.check_width_tier()
 
     @model_validator(mode="after")
-    def _memory_names_its_mig_project(self) -> MmDdrJobShellRequest:
-        if not self.platform.memory.mig_prj:
-            raise ValueError(f"platform {self.platform.name!r} memory tier {self.platform.memory.name!r} names no mig_prj; the DDR shell needs one")
+    def _memory_names_its_controller(self) -> MmDdrJobShellRequest:
+        memory = self.platform.memory
+        if memory.ddr4 is not None:
+            return self
+        if not memory.mig_prj:
+            raise ValueError(
+                f"platform {self.platform.name!r} memory tier {memory.name!r} names no mig_prj and no ddr4 controller; the DDR shell needs one"
+            )
+        if self.mig_prj is None:
+            raise ValueError(f"platform {self.platform.name!r} memory tier {memory.name!r} names mig_prj {memory.mig_prj!r}; pass its project file")
         return self
 
     def check_width_tier(self) -> MmDdrJobShellRequest:
@@ -228,7 +236,91 @@ def ddr_shell_constraints_xdc(platform: PlatformDefinition) -> str:
 
 def _constrains_port(platform: PlatformDefinition, port: str) -> bool:
     """Whether the platform's constraints place the top-level ``port``."""
-    return re.search(rf"get_ports\s+\{{?{re.escape(port)}\b", platform.constraints_xdc) is not None
+    return _places_port(platform.constraints_xdc, port)
+
+
+def _places_port(constraints: str, port: str) -> bool:
+    return re.search(rf"get_ports\s+\{{?{re.escape(port)}\b", constraints) is not None
+
+
+def _mig_7series_controller_tcl(request: MmDdrJobShellRequest) -> str:
+    """The 7-series memory controller and the XADC that feeds its
+    temperature compensation. Resets follow the proven wiring: ``sys_rst``
+    and ``aresetn`` tied high, calibration status on LED_A4."""
+    # the XADC rides axi_aclk; its DCLK setting follows the personality
+    # (125 on a Gen1 x4 personality, 250 on a Gen2 x8 one)
+    xadc_dclk_mhz = request.platform.host_link.xdma_personality.axi_clock_mhz()
+    return f"""
+# memory controller from the vendored proven configuration; the .prj owns
+# the DDR3 and sys_clk pin placement
+set mig_0 [create_bd_cell -type ip -vlnv xilinx.com:ip:mig_7series mig_0]
+set_property -dict [list \\
+    CONFIG.XML_INPUT_FILE "$origin_dir/{request.staged_mig_prj_name}" \\
+    CONFIG.RESET_BOARD_INTERFACE {{Custom}} \\
+    CONFIG.MIG_DONT_TOUCH_PARAM {{Custom}} \\
+    CONFIG.BOARD_MIG_PARAM {{Custom}} \\
+] $mig_0
+
+set sys_clk [create_bd_intf_port -mode Slave -vlnv xilinx.com:interface:diff_clock_rtl:1.0 sys_clk]
+set_property CONFIG.FREQ_HZ {{200000000}} $sys_clk
+connect_bd_intf_net $sys_clk [get_bd_intf_pins mig_0/SYS_CLK]
+make_bd_intf_pins_external [get_bd_intf_pins mig_0/DDR3]
+set_property name DDR3 [get_bd_intf_ports DDR3_0]
+
+set mig_high [create_bd_cell -type ip -vlnv xilinx.com:ip:xlconstant mig_high]
+set_property -dict [list CONFIG.CONST_VAL {{1}} CONFIG.CONST_WIDTH {{1}}] $mig_high
+connect_bd_net [get_bd_pins mig_high/dout] [get_bd_pins mig_0/sys_rst] [get_bd_pins mig_0/aresetn]
+set calib_led_port [create_bd_port -dir O LED_A4]
+connect_bd_net [get_bd_pins mig_0/init_calib_complete] $calib_led_port
+
+set xadc_0 [create_bd_cell -type ip -vlnv xilinx.com:ip:xadc_wiz xadc_0]
+set_property -dict [list \\
+    CONFIG.INTERFACE_SELECTION {{Enable_AXI}} \\
+    CONFIG.ENABLE_TEMP_BUS {{true}} \\
+    CONFIG.DCLK_FREQUENCY {{{xadc_dclk_mhz}}} \\
+    CONFIG.ADC_CONVERSION_RATE {{1000}} \\
+    CONFIG.ENABLE_RESET {{false}} \\
+] $xadc_0
+connect_bd_net [get_bd_pins xadc_0/temp_out] [get_bd_pins mig_0/device_temp_i]
+"""
+
+
+def _ddr4_controller_tcl(request: MmDdrJobShellRequest) -> str:
+    """The UltraScale DDR4 controller. Its reference clock port carries the
+    frequency the controller is configured for. ``sys_rst`` is active high
+    and tied low; ``c0_ddr4_aresetn`` comes from a reset block in the
+    controller's ``ui_clk`` domain. The calibration LED exists only when the
+    constraints place it, and the board's tie-low pins are driven here."""
+    ddr4 = request.platform.memory.ddr4
+    assert ddr4 is not None, "the caller selects this controller"
+    calib_led = ""
+    if _places_port(ddr_shell_constraints_xdc(request.platform), "LED_A4"):
+        calib_led = """set calib_led_port [create_bd_port -dir O LED_A4]
+connect_bd_net [get_bd_pins ddr4_0/c0_init_calib_complete] $calib_led_port
+"""
+    tie_low = "".join(f"connect_bd_net [get_bd_pins ddr4_low/dout] [create_bd_port -dir O {port}]\n" for port in ddr4.tie_low_ports)
+    return f"""
+# memory controller from the tier's configuration; the tier's constraints
+# own the DDR4 and reference clock pin placement
+set ddr4_0 [create_bd_cell -type ip -vlnv xilinx.com:ip:ddr4 ddr4_0]
+set_property -dict [list \\
+{ddr4.to_tcl_config()} \\
+] $ddr4_0
+
+set ddr4_sys_clk [create_bd_intf_port -mode Slave -vlnv xilinx.com:interface:diff_clock_rtl:1.0 ddr4_sys_clk]
+set_property CONFIG.FREQ_HZ {{{ddr4.reference_clock_hz()}}} $ddr4_sys_clk
+connect_bd_intf_net $ddr4_sys_clk [get_bd_intf_pins ddr4_0/C0_SYS_CLK]
+make_bd_intf_pins_external [get_bd_intf_pins ddr4_0/C0_DDR4]
+set_property name ddr4 [get_bd_intf_ports C0_DDR4_0]
+
+set ddr4_low [create_bd_cell -type ip -vlnv xilinx.com:ip:xlconstant ddr4_low]
+set_property -dict [list CONFIG.CONST_VAL {{0}} CONFIG.CONST_WIDTH {{1}}] $ddr4_low
+connect_bd_net [get_bd_pins ddr4_low/dout] [get_bd_pins ddr4_0/sys_rst]
+{tie_low}set ddr4_rst [create_bd_cell -type ip -vlnv xilinx.com:ip:proc_sys_reset ddr4_rst]
+connect_bd_net [get_bd_pins ddr4_0/c0_ddr4_ui_clk] [get_bd_pins ddr4_rst/slowest_sync_clk]
+connect_bd_net [get_bd_pins ddr4_0/c0_ddr4_ui_clk_sync_rst] [get_bd_pins ddr4_rst/ext_reset_in]
+connect_bd_net [get_bd_pins ddr4_rst/peripheral_aresetn] [get_bd_pins ddr4_0/c0_ddr4_aresetn]
+{calib_led}"""
 
 
 def _placeholder_guard_tcl(platform: PlatformDefinition) -> str:
@@ -471,13 +563,11 @@ exit 0
 def mm_ddr_job_shell_project_tcl(request: MmDdrJobShellRequest) -> str:
     """Full batch-mode project script for the DDR-staged job shell: the MM
     shell's XDMA personality with the staging BRAMs replaced by the memory
-    controller (configured from the vendored .prj — the proven bring-up
-    configuration, which also owns the sys_clk/DDR3 pin placement). The
-    XDMA memory path and the job top's AXI4 master share the controller
-    through one smartconnect that also bridges into the controller's
-    ui_clk domain; resets follow the proven wiring (sys_rst and aresetn
-    tied high, calibration status on LED_A4, XADC temperature into
-    device_temp_i)."""
+    tier's controller (a 7-series MIG from its vendored .prj, or an
+    UltraScale DDR4 controller from the tier's configuration). The XDMA
+    memory path and the job top's AXI4 master share the controller through
+    one smartconnect that also bridges into the controller's ui_clk
+    domain."""
     # re-run the tier gate here: model_copy(update=) skips validators, so a
     # copied request could otherwise carry a width the platform refuses
     request.check_width_tier()
@@ -489,9 +579,14 @@ def mm_ddr_job_shell_project_tcl(request: MmDdrJobShellRequest) -> str:
     )
     convert = request.platform.job_clock_mhz is not None
     job_domain = _job_clock_domain_tcl(request) if convert else ""
-    # the XADC rides axi_aclk; its DCLK setting follows the personality
-    # (125 on a Gen1 x4 personality, 250 on a Gen2 x8 one)
-    xadc_dclk_mhz = request.platform.host_link.xdma_personality.axi_clock_mhz()
+    if request.platform.memory.ddr4 is not None:
+        controller = _ddr4_controller_tcl(request)
+        memory_axi, memory_clk, memory_seg = "ddr4_0/C0_DDR4_S_AXI", "ddr4_0/c0_ddr4_ui_clk", "ddr4_0/C0_DDR4_MEMORY_MAP/C0_DDR4_ADDRESS_BLOCK"
+        xadc = False
+    else:
+        controller = _mig_7series_controller_tcl(request)
+        memory_axi, memory_clk, memory_seg = "mig_0/S_AXI", "mig_0/ui_clk", "mig_0/memmap/memaddr"
+        xadc = True
     smc_clocks = "3" if convert else "2"
     # the job master(s): one shared M_AXI at 64, split read/write at wider tiers
     if request.data_width == 64:
@@ -505,15 +600,24 @@ def mm_ddr_job_shell_project_tcl(request: MmDdrJobShellRequest) -> str:
         )
     _assign = (
         "assign_bd_address -offset 0x00000000 -range 0x{bytes:08X} "
-        "-target_address_space [get_bd_addr_spaces {top}_0/{space}] [get_bd_addr_segs mig_0/memmap/memaddr] -force"
+        "-target_address_space [get_bd_addr_spaces {top}_0/{space}] [get_bd_addr_segs {seg}] -force"
     )
     if request.data_width == 64:
-        job_master_addr_assigns = _assign.format(bytes=request.ddr_bytes, top=request.top_module, space="M_AXI")
+        job_master_addr_assigns = _assign.format(bytes=request.ddr_bytes, top=request.top_module, space="M_AXI", seg=memory_seg)
     else:
         job_master_addr_assigns = "\n".join(
-            _assign.format(bytes=request.ddr_bytes, top=request.top_module, space=space) for space in ("M_AXI_R", "M_AXI_W")
+            _assign.format(bytes=request.ddr_bytes, top=request.top_module, space=space, seg=memory_seg) for space in ("M_AXI_R", "M_AXI_W")
         )
-    smc_lite_config = "CONFIG.NUM_SI {1} CONFIG.NUM_MI {2} CONFIG.NUM_CLKS {2}" if convert else "CONFIG.NUM_SI {1} CONFIG.NUM_MI {2}"
+    smc_lite_config = f"CONFIG.NUM_SI {{1}} CONFIG.NUM_MI {{{2 if xadc else 1}}}" + (" CONFIG.NUM_CLKS {2}" if convert else "")
+    xadc_lite = "connect_bd_intf_net [get_bd_intf_pins smc_lite/M01_AXI] [get_bd_intf_pins xadc_0/s_axi_lite]\n" if xadc else ""
+    xadc_clk_sink = " [get_bd_pins xadc_0/s_axi_aclk]" if xadc else ""
+    xadc_rst_sink = " [get_bd_pins xadc_0/s_axi_aresetn]" if xadc else ""
+    xadc_assign = (
+        f"assign_bd_address -offset 0x{request.xadc_window_offset:08X} -range 0x00010000 "
+        "-target_address_space [get_bd_addr_spaces xdma_0/M_AXI_LITE] [get_bd_addr_segs xadc_0/s_axi_lite/*] -force\n"
+        if xadc
+        else ""
+    )
     top_clk_sink = "" if convert else f" \\\n    [get_bd_pins {request.top_module}_0/s_axi_aclk]"
     top_rst_sink = "" if convert else f" \\\n    [get_bd_pins {request.top_module}_0/s_axi_aresetn]"
     job_wiring = (
@@ -525,46 +629,14 @@ def mm_ddr_job_shell_project_tcl(request: MmDdrJobShellRequest) -> str:
         if convert
         else ""
     )
-    staging = f"""{job_domain}
-# memory controller from the vendored proven configuration; the .prj owns
-# the DDR3 and sys_clk pin placement
-set mig_0 [create_bd_cell -type ip -vlnv xilinx.com:ip:mig_7series mig_0]
-set_property -dict [list \\
-    CONFIG.XML_INPUT_FILE "$origin_dir/{request.staged_mig_prj_name}" \\
-    CONFIG.RESET_BOARD_INTERFACE {{Custom}} \\
-    CONFIG.MIG_DONT_TOUCH_PARAM {{Custom}} \\
-    CONFIG.BOARD_MIG_PARAM {{Custom}} \\
-] $mig_0
-
-set sys_clk [create_bd_intf_port -mode Slave -vlnv xilinx.com:interface:diff_clock_rtl:1.0 sys_clk]
-set_property CONFIG.FREQ_HZ {{200000000}} $sys_clk
-connect_bd_intf_net $sys_clk [get_bd_intf_pins mig_0/SYS_CLK]
-make_bd_intf_pins_external [get_bd_intf_pins mig_0/DDR3]
-set_property name DDR3 [get_bd_intf_ports DDR3_0]
-
-set mig_high [create_bd_cell -type ip -vlnv xilinx.com:ip:xlconstant mig_high]
-set_property -dict [list CONFIG.CONST_VAL {{1}} CONFIG.CONST_WIDTH {{1}}] $mig_high
-connect_bd_net [get_bd_pins mig_high/dout] [get_bd_pins mig_0/sys_rst] [get_bd_pins mig_0/aresetn]
-set calib_led_port [create_bd_port -dir O LED_A4]
-connect_bd_net [get_bd_pins mig_0/init_calib_complete] $calib_led_port
-
-set xadc_0 [create_bd_cell -type ip -vlnv xilinx.com:ip:xadc_wiz xadc_0]
-set_property -dict [list \\
-    CONFIG.INTERFACE_SELECTION {{Enable_AXI}} \\
-    CONFIG.ENABLE_TEMP_BUS {{true}} \\
-    CONFIG.DCLK_FREQUENCY {{{xadc_dclk_mhz}}} \\
-    CONFIG.ADC_CONVERSION_RATE {{1000}} \\
-    CONFIG.ENABLE_RESET {{false}} \\
-] $xadc_0
-connect_bd_net [get_bd_pins xadc_0/temp_out] [get_bd_pins mig_0/device_temp_i]
-
+    staging = f"""{job_domain}{controller}
 # one memory-side smartconnect: XDMA (128-bit) and the job master (64-bit)
 # into the controller's 128-bit S_AXI, bridging 125 MHz -> ui_clk
 set smc [create_bd_cell -type ip -vlnv xilinx.com:ip:smartconnect smc]
 set_property -dict [list CONFIG.NUM_SI {{{smc_num_si}}} CONFIG.NUM_MI {{1}} CONFIG.NUM_CLKS {{{smc_clocks}}}] $smc
 connect_bd_intf_net [get_bd_intf_pins xdma_0/M_AXI] [get_bd_intf_pins smc/S00_AXI]
 {job_master_connects}
-connect_bd_intf_net [get_bd_intf_pins smc/M00_AXI] [get_bd_intf_pins mig_0/S_AXI]
+connect_bd_intf_net [get_bd_intf_pins smc/M00_AXI] [get_bd_intf_pins {memory_axi}]
 
 # the proven shell routes M_AXI_LITE through an interconnect, never directly
 # into a register block; smc_lite mirrors that (pipelined, spec-strict
@@ -573,27 +645,25 @@ set smc_lite [create_bd_cell -type ip -vlnv xilinx.com:ip:smartconnect smc_lite]
 set_property -dict [list {smc_lite_config}] $smc_lite
 connect_bd_intf_net [get_bd_intf_pins xdma_0/M_AXI_LITE] [get_bd_intf_pins smc_lite/S00_AXI]
 connect_bd_intf_net [get_bd_intf_pins smc_lite/M00_AXI] [get_bd_intf_pins {request.top_module}_0/S_AXI]
-connect_bd_intf_net [get_bd_intf_pins smc_lite/M01_AXI] [get_bd_intf_pins xadc_0/s_axi_lite]
-
+{xadc_lite}
 connect_bd_net [get_bd_pins xdma_0/axi_aclk] \\
-    [get_bd_pins smc/aclk] [get_bd_pins smc_lite/aclk] [get_bd_pins xadc_0/s_axi_aclk]{top_clk_sink}
-connect_bd_net [get_bd_pins mig_0/ui_clk] [get_bd_pins smc/aclk1]
+    [get_bd_pins smc/aclk] [get_bd_pins smc_lite/aclk]{xadc_clk_sink}{top_clk_sink}
+connect_bd_net [get_bd_pins {memory_clk}] [get_bd_pins smc/aclk1]
 connect_bd_net [get_bd_pins xdma_0/axi_aresetn] \\
-    [get_bd_pins smc/aresetn] [get_bd_pins smc_lite/aresetn] [get_bd_pins xadc_0/s_axi_aresetn]{top_rst_sink}
+    [get_bd_pins smc/aresetn] [get_bd_pins smc_lite/aresetn]{xadc_rst_sink}{top_rst_sink}
 {job_wiring}
-assign_bd_address -offset 0x00000000 -range 0x{request.ddr_bytes:08X} -target_address_space [get_bd_addr_spaces xdma_0/M_AXI] [get_bd_addr_segs mig_0/memmap/memaddr] -force
+assign_bd_address -offset 0x00000000 -range 0x{request.ddr_bytes:08X} -target_address_space [get_bd_addr_spaces xdma_0/M_AXI] [get_bd_addr_segs {memory_seg}] -force
 {job_master_addr_assigns}
 assign_bd_address -offset 0x{request.register_window_offset:08X} -range 0x00001000 -target_address_space [get_bd_addr_spaces xdma_0/M_AXI_LITE] [get_bd_addr_segs {request.top_module}_0/S_AXI/*] -force
-assign_bd_address -offset 0x{request.xadc_window_offset:08X} -range 0x00010000 -target_address_space [get_bd_addr_spaces xdma_0/M_AXI_LITE] [get_bd_addr_segs xadc_0/s_axi_lite/*] -force
-
+{xadc_assign}
 """
     return preamble + staging + _build_postamble_tcl(request)
 
 
 def write_mm_ddr_job_shell_artifacts(request: MmDdrJobShellRequest) -> tuple[Path, ...]:
-    """Write the caller-generated sources, the vendored MIG .prj, project
-    Tcl, constraints, and swizzle hook into ``request.output_root``;
-    returns the written paths."""
+    """Write the caller-generated sources, the vendored MIG .prj when the
+    memory tier names one, project Tcl, constraints, and swizzle hook into
+    ``request.output_root``; returns the written paths."""
     request.output_root.mkdir(parents=True, exist_ok=True)
     written = []
 
@@ -602,9 +672,10 @@ def write_mm_ddr_job_shell_artifacts(request: MmDdrJobShellRequest) -> tuple[Pat
         path.write_text(text)
         written.append(path)
 
-    prj_path = request.output_root / request.staged_mig_prj_name
-    prj_path.write_text(request.mig_prj.read_text())
-    written.append(prj_path)
+    if request.mig_prj is not None:
+        prj_path = request.output_root / request.staged_mig_prj_name
+        prj_path.write_text(request.mig_prj.read_text())
+        written.append(prj_path)
 
     for name, text in _shell_script_files(request, constraints=ddr_shell_constraints_xdc(request.platform)):
         path = request.output_root / name
