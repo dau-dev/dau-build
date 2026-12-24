@@ -482,8 +482,9 @@ class SynthesizeCoresTask(BuildCallableModel):
         RTL produced them. A run whose numbers match a stamp recorded against
         DIFFERENT sources matched by luck."""
         util = (output_root / f"{definition.module}.util.rpt").read_text()
-        lut = _util_value(util, r"Slice LUTs\*?")
-        ff = _util_value(util, r"Slice Registers")
+        # a 7-series report counts slices, an UltraScale one CLBs
+        lut = _util_value(util, r"(?:Slice|CLB) LUTs\*?")
+        ff = _util_value(util, r"(?:Slice|CLB) Registers")
         bram = _util_float(util, r"Block RAM Tile")
         dsp = _util_value(util, r"DSPs")
         wns = None

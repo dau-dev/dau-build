@@ -22,6 +22,7 @@ The rules that ARE general, learned on hardware and paid for in bring-up:
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from ccflow import BaseModel
@@ -225,6 +226,11 @@ def ddr_shell_constraints_xdc(platform: PlatformDefinition) -> str:
     return base + "\n" + platform.memory.constraints_xdc
 
 
+def _constrains_port(platform: PlatformDefinition, port: str) -> bool:
+    """Whether the platform's constraints place the top-level ``port``."""
+    return re.search(rf"get_ports\s+\{{?{re.escape(port)}\b", platform.constraints_xdc) is not None
+
+
 def _placeholder_guard_tcl(platform: PlatformDefinition) -> str:
     """A hard refusal at the top of a placeholder board's project script: the
     project may be generated and inspected, but any build attempt — through
@@ -247,7 +253,29 @@ def _project_preamble_tcl(request, *, banner: str) -> str:
     shell starts from the platform's PCIe front end, carrying its COMPLETE
     XDMA personality: a board's proven parameter set goes in verbatim, never
     reduced to the subset that looks load-bearing."""
-    xdma_config = request.platform.host_link.xdma_personality.to_tcl_config()
+    platform = request.platform
+    xdma_config = platform.host_link.xdma_personality.to_tcl_config()
+    if platform.host_link.split_reference_clock:
+        reference_clock = (
+            "connect_bd_net [get_bd_pins refclk_buf/IBUF_OUT] [get_bd_pins xdma_0/sys_clk_gt]\n"
+            "connect_bd_net [get_bd_pins refclk_buf/IBUF_DS_ODIV2] [get_bd_pins xdma_0/sys_clk]"
+        )
+    else:
+        reference_clock = "connect_bd_net [get_bd_pins refclk_buf/IBUF_OUT] [get_bd_pins xdma_0/sys_clk]"
+    # CLKREQ# and the link LED are pins some boards have: each port exists
+    # where the board's constraints place it, since a port with no pin is
+    # one the tools place themselves
+    clkreq_cell = board_ports = ""
+    if _constrains_port(platform, "pcie_clkreq_l"):
+        clkreq_cell = (
+            "set clkreq_low [create_bd_cell -type ip -vlnv xilinx.com:ip:xlconstant clkreq_low]\n"
+            "set_property -dict [list CONFIG.CONST_VAL {0} CONFIG.CONST_WIDTH {1}] $clkreq_low\n"
+        )
+        board_ports += (
+            "set clkreq_port [create_bd_port -dir O -from 0 -to 0 pcie_clkreq_l]\nconnect_bd_net [get_bd_pins clkreq_low/dout] $clkreq_port\n"
+        )
+    if _constrains_port(platform, "LED_M2"):
+        board_ports += "set led_port [create_bd_port -dir O -from 0 -to 0 LED_M2]\nconnect_bd_net [get_bd_pins xdma_0/user_lnk_up] $led_port\n"
     generated_paths = tuple(request.output_root / name for name, _ in request.generated_sources)
     # A core that `include`s a header needs that header IN THE PROJECT, not
     # merely on an include path: Vivado refuses with "Given include File
@@ -296,9 +324,7 @@ set_property -dict [list \\
 
 set refclk_buf [create_bd_cell -type ip -vlnv xilinx.com:ip:util_ds_buf refclk_buf]
 set_property CONFIG.C_BUF_TYPE {{IBUFDSGTE}} $refclk_buf
-set clkreq_low [create_bd_cell -type ip -vlnv xilinx.com:ip:xlconstant clkreq_low]
-set_property -dict [list CONFIG.CONST_VAL {{0}} CONFIG.CONST_WIDTH {{1}}] $clkreq_low
-
+{clkreq_cell}
 make_bd_intf_pins_external [get_bd_intf_pins xdma_0/pcie_mgt]
 set_property name pcie_mgt [get_bd_intf_ports pcie_mgt_0]
 set pcie_clkin [create_bd_intf_port -mode Slave -vlnv xilinx.com:interface:diff_clock_rtl:1.0 pcie_clkin]
@@ -307,11 +333,7 @@ connect_bd_intf_net $pcie_clkin [get_bd_intf_pins refclk_buf/CLK_IN_D]
 set pci_reset [create_bd_port -dir I -type rst pci_reset]
 set_property CONFIG.POLARITY {{ACTIVE_LOW}} $pci_reset
 connect_bd_net $pci_reset [get_bd_pins xdma_0/sys_rst_n]
-set clkreq_port [create_bd_port -dir O -from 0 -to 0 pcie_clkreq_l]
-connect_bd_net [get_bd_pins clkreq_low/dout] $clkreq_port
-set led_port [create_bd_port -dir O -from 0 -to 0 LED_M2]
-connect_bd_net [get_bd_pins xdma_0/user_lnk_up] $led_port
-connect_bd_net [get_bd_pins refclk_buf/IBUF_OUT] [get_bd_pins xdma_0/sys_clk]
+{board_ports}{reference_clock}
 
 set dau_job [create_bd_cell -type module -reference {request.top_module} {request.top_module}_0]
 """
@@ -624,6 +646,7 @@ def mm_job_shell_project_tcl(request: MmJobShellRequest) -> str:
         if convert
         else ""
     )
+    axi_bits = request.platform.host_link.xdma_personality.axi_data_bits()
     staging = f"""{job_domain}
 set bram_ctrl_in [create_bd_cell -type ip -vlnv xilinx.com:ip:axi_bram_ctrl bram_ctrl_in]
 set_property -dict [list CONFIG.DATA_WIDTH {{64}} CONFIG.SINGLE_PORT_BRAM {{1}}] $bram_ctrl_in
@@ -642,9 +665,9 @@ connect_bd_intf_net [get_bd_intf_pins {request.top_module}_0/BRAM_OUT] [get_bd_i
 set smc [create_bd_cell -type ip -vlnv xilinx.com:ip:smartconnect smc]
 set_property -dict [list CONFIG.NUM_SI {{1}} CONFIG.NUM_MI {{2}}] $smc
 set dw_in [create_bd_cell -type ip -vlnv xilinx.com:ip:axi_dwidth_converter dw_in]
-set_property -dict [list CONFIG.SI_DATA_WIDTH {{128}} CONFIG.MI_DATA_WIDTH {{64}}] $dw_in
+set_property -dict [list CONFIG.SI_DATA_WIDTH {{{axi_bits}}} CONFIG.MI_DATA_WIDTH {{64}}] $dw_in
 set dw_out [create_bd_cell -type ip -vlnv xilinx.com:ip:axi_dwidth_converter dw_out]
-set_property -dict [list CONFIG.SI_DATA_WIDTH {{128}} CONFIG.MI_DATA_WIDTH {{64}}] $dw_out
+set_property -dict [list CONFIG.SI_DATA_WIDTH {{{axi_bits}}} CONFIG.MI_DATA_WIDTH {{64}}] $dw_out
 connect_bd_intf_net [get_bd_intf_pins xdma_0/M_AXI] [get_bd_intf_pins smc/S00_AXI]
 connect_bd_intf_net [get_bd_intf_pins smc/M00_AXI] [get_bd_intf_pins dw_in/S_AXI]
 connect_bd_intf_net [get_bd_intf_pins dw_in/M_AXI] [get_bd_intf_pins bram_ctrl_in/S_AXI]

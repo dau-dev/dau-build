@@ -41,8 +41,6 @@ set_property -dict [list \
 
 set refclk_buf [create_bd_cell -type ip -vlnv xilinx.com:ip:util_ds_buf refclk_buf]
 set_property CONFIG.C_BUF_TYPE {IBUFDSGTE} $refclk_buf
-set clkreq_low [create_bd_cell -type ip -vlnv xilinx.com:ip:xlconstant clkreq_low]
-set_property -dict [list CONFIG.CONST_VAL {0} CONFIG.CONST_WIDTH {1}] $clkreq_low
 
 make_bd_intf_pins_external [get_bd_intf_pins xdma_0/pcie_mgt]
 set_property name pcie_mgt [get_bd_intf_ports pcie_mgt_0]
@@ -52,10 +50,6 @@ connect_bd_intf_net $pcie_clkin [get_bd_intf_pins refclk_buf/CLK_IN_D]
 set pci_reset [create_bd_port -dir I -type rst pci_reset]
 set_property CONFIG.POLARITY {ACTIVE_LOW} $pci_reset
 connect_bd_net $pci_reset [get_bd_pins xdma_0/sys_rst_n]
-set clkreq_port [create_bd_port -dir O -from 0 -to 0 pcie_clkreq_l]
-connect_bd_net [get_bd_pins clkreq_low/dout] $clkreq_port
-set led_port [create_bd_port -dir O -from 0 -to 0 LED_M2]
-connect_bd_net [get_bd_pins xdma_0/user_lnk_up] $led_port
 connect_bd_net [get_bd_pins refclk_buf/IBUF_OUT] [get_bd_pins xdma_0/sys_clk]
 
 set dau_job [create_bd_cell -type module -reference my_top my_top_0]

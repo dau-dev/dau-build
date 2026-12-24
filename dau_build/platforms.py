@@ -73,6 +73,16 @@ class XdmaPersonality(BaseModel):
             raise ValueError(f"cannot parse pcie lane width from personality: {width!r}")
         return int(width[1:])
 
+    def axi_data_bits(self) -> int:
+        """The width of the endpoint's AXI data buses from ``axi_data_width``
+        (``"128_bit"`` → ``128``): what a shell converts down from on the way
+        to its staging memories."""
+        width = self.params.get("axi_data_width", "")
+        bits = width.removesuffix("_bit")
+        if not bits.isdigit():
+            raise ValueError(f"cannot parse axi data width from personality axi_data_width: {width!r}")
+        return int(bits)
+
     def axi_clock_mhz(self) -> int:
         """The XDMA ``axi_aclk`` frequency in MHz from ``axisten_freq`` —
         the clock the endpoint presents its AXI interfaces on (125 for a
@@ -115,6 +125,11 @@ class HostLink(BaseModel):
     interface: str
     pcie_lanes: int
     xdma_personality: XdmaPersonality = Field(default_factory=XdmaPersonality)
+    # an UltraScale endpoint takes the reference clock twice: its
+    # transceivers on ``sys_clk_gt`` from the buffer's output and its logic
+    # on ``sys_clk`` from the buffer's ODIV2. A 7-series endpoint has the one
+    # ``sys_clk``
+    split_reference_clock: bool = False
     expected_link_width: int | None = None
     expected_link_speed_gts: float | None = None
     # measured on the host the board sits in, so set by the board-on-host
@@ -305,6 +320,12 @@ class HostAccess(BaseModel):
     # reprogram; a measured bench fact, explicit rather than inferred from
     # rescan_bdfs order
     reset_bridge_bdf: str | None = None
+    # remove that bridge before the rescan that follows a volatile reprogram.
+    # A rescan leaves an enabled bridge's windows as they are, so a design
+    # whose BARs need a window the firmware did not open at boot enumerates
+    # with BARs assigned and reads all-ones. A bridge the rescan finds again
+    # has its windows programmed. A measured bench fact
+    rescan_removes_bridge: bool = False
     # command prefix for the host-side PRIVILEGED PCIe steps (sysfs writes,
     # setpci, the runtime-PM hold), e.g. ("sudo",). The deadman self-escalates
     # (it invokes `sudo systemctl` itself) and the JTAG programmer runs
