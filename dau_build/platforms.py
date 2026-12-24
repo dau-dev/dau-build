@@ -320,6 +320,12 @@ class HostAccess(BaseModel):
     # reprogram; a measured bench fact, explicit rather than inferred from
     # rescan_bdfs order
     reset_bridge_bdf: str | None = None
+    # remove that bridge before the rescan that follows a volatile reprogram.
+    # A rescan leaves an enabled bridge's windows as they are, so a design
+    # whose BARs need a window the firmware did not open at boot enumerates
+    # with BARs assigned and reads all-ones. A bridge the rescan finds again
+    # has its windows programmed. A measured bench fact
+    rescan_removes_bridge: bool = False
     # command prefix for the host-side PRIVILEGED PCIe steps (sysfs writes,
     # setpci, the runtime-PM hold), e.g. ("sudo",). The deadman self-escalates
     # (it invokes `sudo systemctl` itself) and the JTAG programmer runs

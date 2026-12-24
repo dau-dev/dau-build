@@ -1943,6 +1943,32 @@ def test_sram_program_plan_is_the_proven_ladder() -> None:
     assert [step.name for step in bare] == [step.name for step in steps if step.name != "verify-device"]
 
 
+def test_sram_program_plan_removes_the_bridge_where_the_host_needs_it() -> None:
+    """A rescan does not reprogram an enabled bridge's windows. On a host
+    that declares ``rescan_removes_bridge`` the bridge is removed after the
+    bus reset, so the rescan finds it again and opens the windows the new
+    design's BARs need."""
+    from dau_build.hardware_plan import SramProgramPlan
+
+    config = _bench_config(
+        work_root=Path("/tmp/w"),
+        bitstream_path=Path("/tmp/design.bit"),
+        reset_bridge_bdf="0000:00:1c.4",
+        rescan_removes_bridge=True,
+        privilege_prefix=("sudo",),
+    )
+    steps = SramProgramPlan().compose(config)
+    names = [step.name for step in steps]
+    assert names[names.index("secondary-bus-reset") : names.index("lspci-endpoint")] == [
+        "secondary-bus-reset",
+        "remove-bridge",
+        "pci-global-rescan-settle",
+    ]
+    remove = next(step for step in steps if step.name == "remove-bridge")
+    assert remove.argv[:3] == ("sudo", "sh", "-c")
+    assert remove.command_line.endswith("'echo 1 > /sys/bus/pci/devices/0000:00:1c.4/remove'")
+
+
 def test_sram_program_plan_prefixes_only_the_privileged_steps() -> None:
     """The privilege prefix (sudo) fronts the sysfs/setpci/PM-hold steps so
     their writes run as root, but NOT the deadman (it self-escalates via

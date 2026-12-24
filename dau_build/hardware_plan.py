@@ -96,6 +96,7 @@ class HardwareToolchainConfig(BaseModel):
     jtag_cable: str | None = None
     endpoint_bdf: str | None = None
     reset_bridge_bdf: str | None = None
+    rescan_removes_bridge: bool = False
     expected_endpoint_id: str | None = None
     rescan_bdfs: tuple[str, ...] | None = None
     # the board's default programmer (PlatformDefinition.programmer); an
@@ -141,6 +142,7 @@ class HardwareToolchainConfig(BaseModel):
                 "rescan_bdfs": access.rescan_bdfs,
                 "runtime_pm_patterns": access.runtime_pm_patterns,
                 "reset_bridge_bdf": access.reset_bridge_bdf,
+                "rescan_removes_bridge": access.rescan_removes_bridge,
                 "privilege_prefix": access.privilege_prefix,
                 "spi_bridge_bitstream": access.spi_bridge_bitstream,
             }
@@ -689,6 +691,13 @@ def remove_endpoint_step(config: HardwareToolchainConfig) -> ToolStep:
     return _privileged_sh(config, "remove-endpoint", f"test ! -e {remove_path} || echo 1 > {remove_path}")
 
 
+def remove_bridge_step(config: HardwareToolchainConfig) -> ToolStep:
+    """Remove the endpoint's upstream bridge so the rescan that follows
+    finds it again and programs its windows (``rescan_removes_bridge``)."""
+    remove_path = f"/sys/bus/pci/devices/{config.required_host_access('reset_bridge_bdf')}/remove"
+    return _privileged_sh(config, "remove-bridge", f"echo 1 > {remove_path}")
+
+
 def pci_global_rescan_step() -> ToolStep:
     return ToolStep("pci-global-rescan", ("sh", "-c", "echo 1 > /sys/bus/pci/rescan"))
 
@@ -1053,6 +1062,10 @@ def sram_program_plan(config: HardwareToolchainConfig, *, deadman_timeout_s: int
         remove_endpoint_step(config),
         program_volatile_step(config),
         secondary_bus_reset_step(config),
+    ]
+    if config.rescan_removes_bridge:
+        steps.append(remove_bridge_step(config))
+    steps += [
         # && chaining: a failed rescan write must fail the step, not be
         # masked by the settle sleep's exit status
         _privileged_sh(config, "pci-global-rescan-settle", "echo 1 > /sys/bus/pci/rescan && sleep 4"),
