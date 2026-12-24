@@ -246,7 +246,7 @@ def _probe_platform(**overrides):
         "host_link": HostLink(
             interface="pcie-xdma",
             pcie_lanes=8,
-            xdma_personality=XdmaPersonality(params={"pl_link_cap_max_link_width": "X8", "axisten_freq": "125"}),
+            xdma_personality=XdmaPersonality(params={"pl_link_cap_max_link_width": "X8", "axisten_freq": "125", "axi_data_width": "128_bit"}),
         ),
         "storage_tiers": (StorageTier(name="ddr", technology="ddr", capacity_bytes=8 << 30, access="shared", mig_prj="probe_mig.prj"),),
         "constraints_xdc": "set_property CFGBVS GND [current_design]\n",
@@ -381,6 +381,46 @@ def test_job_clock_convert_wraps_the_bram_shell(tmp_path: Path) -> None:
     assert "[get_bd_pins dw_out/s_axi_aclk] \\" not in text  # axi_aclk net no longer reaches the top
     # the XDMA-side staging stays on axi_aclk
     assert "[get_bd_pins bram_ctrl_in/s_axi_aclk]" in text
+
+
+def test_width_converters_take_the_endpoint_data_width(tmp_path: Path) -> None:
+    """The staging BRAMs are 64 bits wide whatever the endpoint presents, so
+    both converters step down from the personality's ``axi_data_width``."""
+    platform = _with_xdma_params(_probe_platform(), axi_data_width="512_bit")
+    text = mm_job_shell_project_tcl(_request(tmp_path).model_copy(update={"platform": platform}))
+    assert text.count("CONFIG.SI_DATA_WIDTH {512} CONFIG.MI_DATA_WIDTH {64}") == 2
+    assert "CONFIG.SI_DATA_WIDTH {128}" not in text
+    import pytest as _pytest
+
+    with _pytest.raises(ValueError, match="axi_data_width"):
+        _with_xdma_params(_probe_platform(), axi_data_width="wide").host_link.xdma_personality.axi_data_bits()
+
+
+def test_split_reference_clock_feeds_the_endpoint_twice(tmp_path: Path) -> None:
+    """An UltraScale endpoint takes the buffer's output on ``sys_clk_gt`` and
+    its ODIV2 on ``sys_clk``; a 7-series endpoint has the one ``sys_clk``."""
+    single = mm_job_shell_project_tcl(_request(tmp_path).model_copy(update={"platform": _probe_platform()}))
+    assert "connect_bd_net [get_bd_pins refclk_buf/IBUF_OUT] [get_bd_pins xdma_0/sys_clk]\n" in single
+    assert "sys_clk_gt" not in single
+    platform = _probe_platform()
+    host_link = platform.host_link.model_copy(update={"split_reference_clock": True})
+    split = mm_job_shell_project_tcl(_request(tmp_path).model_copy(update={"platform": platform.model_copy(update={"host_link": host_link})}))
+    assert "connect_bd_net [get_bd_pins refclk_buf/IBUF_OUT] [get_bd_pins xdma_0/sys_clk_gt]\n" in split
+    assert "connect_bd_net [get_bd_pins refclk_buf/IBUF_DS_ODIV2] [get_bd_pins xdma_0/sys_clk]\n" in split
+
+
+def test_board_ports_follow_the_constraints(tmp_path: Path) -> None:
+    """CLKREQ# and the link LED are ports only on a board whose constraints
+    place them: an unplaced port is one the tools would pick a pin for."""
+    bare = mm_job_shell_project_tcl(_request(tmp_path).model_copy(update={"platform": _probe_platform()}))
+    assert "pcie_clkreq_l" not in bare and "LED_M2" not in bare and "clkreq_low" not in bare
+    constraints = "set_property PACKAGE_PIN A1 [get_ports {pcie_clkreq_l[0]}]\nset_property PACKAGE_PIN B2 [get_ports LED_M2]\n"
+    placed = mm_job_shell_project_tcl(_request(tmp_path).model_copy(update={"platform": _probe_platform(constraints_xdc=constraints)}))
+    assert "set clkreq_port [create_bd_port -dir O -from 0 -to 0 pcie_clkreq_l]" in placed
+    assert "connect_bd_net [get_bd_pins clkreq_low/dout] $clkreq_port" in placed
+    assert "connect_bd_net [get_bd_pins xdma_0/user_lnk_up] $led_port" in placed
+    led_only = mm_job_shell_project_tcl(_request(tmp_path).model_copy(update={"platform": _probe_platform(constraints_xdc="[get_ports LED_M2]\n")}))
+    assert "LED_M2" in led_only and "clkreq" not in led_only
 
 
 def test_job_clock_convert_wraps_the_ddr_shell(tmp_path: Path) -> None:
