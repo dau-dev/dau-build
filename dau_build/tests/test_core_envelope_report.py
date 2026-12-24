@@ -99,6 +99,15 @@ def test_a_run_reports_the_digest_of_what_it_read(tmp_path: Path) -> None:
     assert report.registered_measured_from_matches is None
 
 
+def test_an_ultrascale_report_counts_clbs(tmp_path: Path) -> None:
+    """An UltraScale utilization report names its LUT and register rows by
+    CLB where a 7-series one names them by slice."""
+    (tmp_path / "dau_stand_in.util.rpt").write_text(_UTIL_RPT.replace("Slice LUTs* ", "CLB LUTs*   ").replace("Slice Registers", "CLB Registers  "))
+    (tmp_path / "dau_stand_in.timing.rpt").write_text(_TIMING_RPT)
+    report = SynthesizeCoresTask.parse_reports(_Core(), output_root=tmp_path)
+    assert (report.lut, report.ff) == (1295, 1196)
+
+
 def test_without_a_resolver_no_digest_is_claimed(tmp_path: Path) -> None:
     """A digest is a claim about which files a run read. Without the registry
     view that closes the dependency graph there is nothing to claim."""
