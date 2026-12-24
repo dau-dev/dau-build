@@ -239,14 +239,54 @@ StorageTechnology = Literal["bram", "ddr", "spi-flash", "nvme", "sata"]
 StorageAccess = Literal["owned", "shared"]
 
 
+class Ddr4Controller(BaseModel):
+    """An UltraScale DDR4 memory controller (``xilinx.com:ip:ddr4``) as data:
+    ``params`` are its ``CONFIG.*`` properties, applied verbatim. This
+    controller has no project file that owns pin placement, so the pins of
+    its ``ddr4_*`` and ``ddr4_sys_clk_*`` ports go in the tier's
+    ``constraints_xdc``. ``tie_low_ports`` names board pins outside the
+    controller's interface that the shell drives low (a DRAM test-enable, an
+    address bit the fitted parts do not use)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    params: Mapping[str, str]
+    tie_low_ports: tuple[str, ...] = ()
+
+    @field_validator("params")
+    @classmethod
+    def _freeze_params(cls, value: Mapping[str, str]) -> Mapping[str, str]:
+        if not value:
+            raise ValueError("a ddr4 controller needs its CONFIG parameters")
+        return MappingProxyType(dict(value))
+
+    @field_serializer("params")
+    def _serialize_params(self, value: Mapping[str, str]) -> dict[str, str]:
+        return dict(value)
+
+    def to_tcl_config(self, *, indent: str = "    ") -> str:
+        return " \\\n".join(f"{indent}CONFIG.{key} {{{value}}}" for key, value in self.params.items())
+
+    def reference_clock_hz(self) -> int:
+        """The reference clock the controller is configured for, from
+        ``C0.DDR4_InputClockPeriod`` (picoseconds)."""
+        period_ps = self.params.get("C0.DDR4_InputClockPeriod", "")
+        if not period_ps.isdigit() or int(period_ps) == 0:
+            raise ValueError(f"cannot read the ddr4 reference clock period from C0.DDR4_InputClockPeriod: {period_ps!r}")
+        return round(1e12 / int(period_ps))
+
+
 class StorageTier(BaseModel):
     """One declared storage tier of a platform's inventory. ``owned`` tiers
     back private single-cycle arenas; ``shared`` tiers sit behind handle-based
     transactions. Far technologies are schema-legal and HDL-absent until their
-    tripwire fires (STORAGE_AND_NOC.md). ``constraints_xdc`` carries the
-    memory system's additions to the board pin constraints (IOSTANDARDs for
-    the controller reference clock, calibration LEDs — pin placement stays in
-    the MIG ``.prj``)."""
+    tripwire fires (STORAGE_AND_NOC.md). A DDR tier names its controller one
+    of two ways: ``mig_prj`` (a 7-series MIG project file, which also owns
+    pin placement) or ``ddr4`` (an UltraScale DDR4 controller).
+    ``constraints_xdc`` carries the memory system's additions to the board
+    pin constraints: IOSTANDARDs for the controller reference clock and
+    calibration LEDs beside a MIG ``.prj``, the full pin placement for a
+    ``ddr4`` controller."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -257,7 +297,14 @@ class StorageTier(BaseModel):
     persistent: bool = False
     bandwidth_bytes_per_s: int | None = Field(default=None, gt=0)
     mig_prj: str | None = None
+    ddr4: Ddr4Controller | None = None
     constraints_xdc: str = ""
+
+    @model_validator(mode="after")
+    def _one_controller(self) -> StorageTier:
+        if self.mig_prj and self.ddr4 is not None:
+            raise ValueError(f"storage tier {self.name!r} names both a mig_prj and a ddr4 controller")
+        return self
 
 
 class DdrStaging(BaseModel):

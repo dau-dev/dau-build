@@ -218,6 +218,7 @@ def test_write_ddr_artifacts_vendor_the_mig_prj(tmp_path: Path) -> None:
     written = write_mm_ddr_job_shell_artifacts(request)
     names = sorted(path.name for path in written)
     assert names == ["build_mm_job.tcl", "constraints.xdc", "gt_lane_swizzle.tcl", "my_ddr_top.v", "probe_mig.prj"]
+    assert request.mig_prj is not None
     assert (request.output_root / "probe_mig.prj").read_text() == request.mig_prj.read_text()
     tcl = (request.output_root / "build_mm_job.tcl").read_text()
     assert "my_ddr_top.v" in tcl
@@ -605,3 +606,92 @@ def test_ddr_shell_maps_the_platform_memory_and_needs_its_mig_project(tmp_path: 
         MmDdrJobShellRequest.model_validate({"platform": eight_gib.model_copy(update={"storage_tiers": (tier,)}), **fields})
     with pytest.raises(ValidationError, match="ddr_bytes"):
         MmDdrJobShellRequest.model_validate({"platform": eight_gib, "ddr_bytes": 1 << 30, **fields})
+
+
+def _ddr4_platform(*, calibration_led: bool = False):
+    from dau_build.platforms import Ddr4Controller
+
+    platform = _probe_platform()
+    constraints = "set_property PACKAGE_PIN A1 [get_ports {ddr4_dq[0]}]\n"
+    if calibration_led:
+        constraints += "set_property PACKAGE_PIN B2 [get_ports LED_A4]\n"
+    tier = platform.storage_tiers[0].model_copy(
+        update={
+            "mig_prj": None,
+            "capacity_bytes": 4 << 30,
+            "constraints_xdc": constraints,
+            "ddr4": Ddr4Controller(
+                params={"C0.DDR4_MemoryPart": "EXAMPLE-PART", "C0.DDR4_InputClockPeriod": "3750"},
+                tie_low_ports=("DDR4_TEN",),
+            ),
+        }
+    )
+    return platform.model_copy(update={"storage_tiers": (tier,)})
+
+
+def _ddr4_request(tmp_path: Path, **platform_kwargs) -> MmDdrJobShellRequest:
+    return MmDdrJobShellRequest(
+        platform=_ddr4_platform(**platform_kwargs),
+        output_root=tmp_path / "shell",
+        hdl_sources=(),
+        generated_sources=(("top.v", "module top; endmodule\n"),),
+        top_module="top",
+    )
+
+
+def test_ddr4_tier_builds_the_ultrascale_controller(tmp_path: Path) -> None:
+    """A tier with a ``ddr4`` controller needs no project file: the shell
+    instantiates the DDR4 IP from the tier's parameters, resets it in its
+    own clock domain, and carries no 7-series controller or XADC."""
+    text = mm_ddr_job_shell_project_tcl(_ddr4_request(tmp_path))
+    assert "xilinx.com:ip:ddr4 ddr4_0" in text
+    assert "    CONFIG.C0.DDR4_MemoryPart {EXAMPLE-PART} \\\n    CONFIG.C0.DDR4_InputClockPeriod {3750} \\\n] $ddr4_0" in text
+    assert "mig_0" not in text and "xadc_0" not in text
+    # the reference clock port follows the configured controller
+    assert "set_property CONFIG.FREQ_HZ {266666667} $ddr4_sys_clk" in text
+    assert "set_property name ddr4 [get_bd_intf_ports C0_DDR4_0]" in text
+    # active-high sys_rst tied low; aresetn from the ui_clk domain
+    assert "connect_bd_net [get_bd_pins ddr4_low/dout] [get_bd_pins ddr4_0/sys_rst]" in text
+    assert "connect_bd_net [get_bd_pins ddr4_0/c0_ddr4_ui_clk_sync_rst] [get_bd_pins ddr4_rst/ext_reset_in]" in text
+    assert "connect_bd_net [get_bd_pins ddr4_rst/peripheral_aresetn] [get_bd_pins ddr4_0/c0_ddr4_aresetn]" in text
+    assert "connect_bd_net [get_bd_pins ddr4_low/dout] [create_bd_port -dir O DDR4_TEN]" in text
+    # both masters share the controller across its clock
+    assert "connect_bd_intf_net [get_bd_intf_pins smc/M00_AXI] [get_bd_intf_pins ddr4_0/C0_DDR4_S_AXI]" in text
+    assert "connect_bd_net [get_bd_pins ddr4_0/c0_ddr4_ui_clk] [get_bd_pins smc/aclk1]" in text
+    assert text.count("-range 0x100000000 -target_address_space") == 2
+    assert text.count("[get_bd_addr_segs ddr4_0/C0_DDR4_MEMORY_MAP/C0_DDR4_ADDRESS_BLOCK] -force") == 2
+    # the AXI-Lite side reaches the register block alone
+    assert "CONFIG.NUM_SI {1} CONFIG.NUM_MI {1}" in text
+    assert "smc_lite/M01_AXI" not in text
+    # no calibration LED unless the constraints place one
+    assert "LED_A4" not in text
+    led = mm_ddr_job_shell_project_tcl(_ddr4_request(tmp_path, calibration_led=True))
+    assert "connect_bd_net [get_bd_pins ddr4_0/c0_init_calib_complete] $calib_led_port" in led
+
+
+def test_ddr4_artifacts_carry_the_tier_constraints_and_no_project_file(tmp_path: Path) -> None:
+    request = _ddr4_request(tmp_path)
+    written = write_mm_ddr_job_shell_artifacts(request)
+    assert not [path for path in written if path.suffix == ".prj"]
+    assert "get_ports {ddr4_dq[0]}" in (request.output_root / "constraints.xdc").read_text()
+
+
+def test_a_memory_tier_names_one_controller(tmp_path: Path) -> None:
+    import pytest
+    from pydantic import ValidationError
+
+    from dau_build.platforms import Ddr4Controller, StorageTier
+
+    with pytest.raises(ValidationError, match="both a mig_prj and a ddr4 controller"):
+        StorageTier(name="ddr", technology="ddr", capacity_bytes=1 << 30, access="shared", mig_prj="a.prj", ddr4=Ddr4Controller(params={"a": "b"}))
+    with pytest.raises(ValidationError, match="needs its CONFIG parameters"):
+        Ddr4Controller(params={})
+    # a tier that names a project file still needs the file
+    with pytest.raises(ValidationError, match="pass its project file"):
+        MmDdrJobShellRequest(
+            platform=_probe_platform(),
+            output_root=tmp_path,
+            hdl_sources=(),
+            generated_sources=(("top.v", "module top; endmodule\n"),),
+            top_module="top",
+        )
