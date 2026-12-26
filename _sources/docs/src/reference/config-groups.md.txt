@@ -146,7 +146,7 @@ known-good core byte for byte.
   before it has cores reads).
 - `storage_tiers`, each a `StorageTier` (`name`, `technology`,
   `capacity_bytes`, `access`, `persistent`, `bandwidth_bytes_per_s`,
-  `mig_prj`, `constraints_xdc`); `platform.memory` selects the active shared
+  `mig_prj_xml`, `ddr4`, `constraints_xdc`); `platform.memory` selects the active shared
   tier.
 - `HostLink` (`interface`, `pcie_lanes`, `xdma_personality`,
   `expected_link_width`, `expected_link_speed_gts`, `dma_knee_bytes`,
