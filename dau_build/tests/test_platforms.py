@@ -308,7 +308,7 @@ def test_storage_tiers_declare_the_full_inventory() -> None:
     assert names == ["bram", "ddr"]
     bram, ddr = platform.storage_tiers
     assert bram.access == "owned" and bram.capacity_bytes == 415 * 4608
-    assert ddr.access == "shared" and ddr.mig_prj == "probe_mig.prj"
+    assert ddr.access == "shared" and ddr.mig_prj_xml == '<Project NoOfControllers="1"></Project>\n'
     # the active memory system a build instantiates is the shared tier
     assert platform.memory is ddr
     assert platform.memory.capacity_bytes == 2147483648

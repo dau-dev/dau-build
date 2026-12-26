@@ -105,7 +105,8 @@ storage_tiers:
     technology: ddr
     capacity_bytes: 2147483648
     access: shared
-    mig_prj: probe_mig.prj
+    mig_prj_xml: |
+      <Project NoOfControllers="1"></Project>
     bandwidth_bytes_per_s: 3200000000
     # the memory system's additions to the board XDC: the controller's
     # reference clock IOSTANDARD (pin placement lives in the MIG .prj) and
