@@ -113,7 +113,10 @@ writes the Tcl plus a command-plan runner. Required: `model.cores`,
   into envelope reports, and flags drift from the envelope registered for the
   core. `model.clock_ports` maps clocks not named `clk` (an empty string
   means combinational: no constraint, no timing report). Package cores are
-  rejected as synthesis tops.
+  rejected as synthesis tops. The measured points are also written to
+  `<output_root>/points/<part>.yaml`, an option of dau-core's `points` config
+  group, so `--config-dir <output_root> '+points=[<part>]'` prices those cores
+  on the part. Later runs into the same `output_root` add to the file.
 
 Mode: **run**.
 
