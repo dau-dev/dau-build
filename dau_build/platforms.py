@@ -305,12 +305,14 @@ class StorageTier(BaseModel):
     """One declared storage tier of a platform's inventory. ``owned`` tiers
     back private single-cycle arenas; ``shared`` tiers sit behind handle-based
     transactions. Far technologies are schema-legal and HDL-absent until their
-    tripwire fires (STORAGE_AND_NOC.md). A DDR tier names its controller one
-    of two ways: ``mig_prj`` (a 7-series MIG project file, which also owns
-    pin placement) or ``ddr4`` (an UltraScale DDR4 controller).
+    tripwire fires (STORAGE_AND_NOC.md). A DDR tier carries its controller one
+    of two ways: ``mig_prj_xml`` (the text of a 7-series MIG project, which
+    also owns pin placement) or ``ddr4`` (an UltraScale DDR4 controller).
+    Either way the platform option holds the whole configuration and no
+    file sits beside it.
     ``constraints_xdc`` carries the memory system's additions to the board
     pin constraints: IOSTANDARDs for the controller reference clock and
-    calibration LEDs beside a MIG ``.prj``, the full pin placement for a
+    calibration LEDs beside a MIG project, the full pin placement for a
     ``ddr4`` controller."""
 
     model_config = ConfigDict(frozen=True)
@@ -321,14 +323,14 @@ class StorageTier(BaseModel):
     access: StorageAccess
     persistent: bool = False
     bandwidth_bytes_per_s: int | None = Field(default=None, gt=0)
-    mig_prj: str | None = None
+    mig_prj_xml: str | None = None
     ddr4: Ddr4Controller | None = None
     constraints_xdc: str = ""
 
     @model_validator(mode="after")
     def _one_controller(self) -> StorageTier:
-        if self.mig_prj and self.ddr4 is not None:
-            raise ValueError(f"storage tier {self.name!r} names both a mig_prj and a ddr4 controller")
+        if self.mig_prj_xml and self.ddr4 is not None:
+            raise ValueError(f"storage tier {self.name!r} carries both a mig_prj_xml and a ddr4 controller")
         return self
 
 

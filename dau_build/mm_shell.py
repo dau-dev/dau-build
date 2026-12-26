@@ -82,13 +82,12 @@ class MmDdrJobShellRequest(BaseModel):
     job shell with the block RAM staging replaced by the memory controller
     shared between the XDMA memory path and the job top's AXI4 master. The
     target board is the composed ``platform`` (required); its memory tier
-    states the addressed DDR size and its controller. A 7-series tier names
-    the MIG project it is vendored under, and ``mig_prj`` is where the
-    caller keeps that project file; there the XADC feeds the controller's
-    temperature compensation and is host-readable in the upper half of the
-    AXI-Lite BAR. An UltraScale tier carries its ``ddr4`` controller
-    configuration and needs no project file. The register aperture is the
-    same either way."""
+    states the addressed DDR size and its controller. A 7-series tier carries
+    its MIG project (``mig_prj_xml``), written into the project beside the
+    build script; there the XADC feeds the controller's temperature
+    compensation and is host-readable in the upper half of the AXI-Lite BAR.
+    An UltraScale tier carries its ``ddr4`` controller configuration. The
+    register aperture is the same either way."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -96,7 +95,6 @@ class MmDdrJobShellRequest(BaseModel):
     hdl_sources: tuple[Path, ...]
     generated_sources: tuple[tuple[str, str], ...]
     top_module: str
-    mig_prj: Path | None = None
     platform: PlatformDefinition
     part: str | None = None
     register_window_offset: int = 0x0000_1000
@@ -118,16 +116,12 @@ class MmDdrJobShellRequest(BaseModel):
         return self.check_width_tier()
 
     @model_validator(mode="after")
-    def _memory_names_its_controller(self) -> MmDdrJobShellRequest:
+    def _memory_carries_its_controller(self) -> MmDdrJobShellRequest:
         memory = self.platform.memory
-        if memory.ddr4 is not None:
-            return self
-        if not memory.mig_prj:
+        if memory.ddr4 is None and not memory.mig_prj_xml:
             raise ValueError(
-                f"platform {self.platform.name!r} memory tier {memory.name!r} names no mig_prj and no ddr4 controller; the DDR shell needs one"
+                f"platform {self.platform.name!r} memory tier {memory.name!r} carries no mig_prj_xml and no ddr4 controller; the DDR shell needs one"
             )
-        if self.mig_prj is None:
-            raise ValueError(f"platform {self.platform.name!r} memory tier {memory.name!r} names mig_prj {memory.mig_prj!r}; pass its project file")
         return self
 
     def check_width_tier(self) -> MmDdrJobShellRequest:
@@ -148,11 +142,8 @@ class MmDdrJobShellRequest(BaseModel):
 
     @property
     def staged_mig_prj_name(self) -> str:
-        """The name the MIG ``.prj`` is vendored under inside the project:
-        the platform memory tier's ``mig_prj``."""
-        mig_prj = self.platform.memory.mig_prj
-        assert mig_prj is not None, "checked at construction"
-        return mig_prj
+        """The name the MIG project is written under inside the project."""
+        return f"{self.platform.name}_mig.prj"
 
     @property
     def ddr_bytes(self) -> int:
@@ -672,9 +663,9 @@ def write_mm_ddr_job_shell_artifacts(request: MmDdrJobShellRequest) -> tuple[Pat
         path.write_text(text)
         written.append(path)
 
-    if request.mig_prj is not None:
+    if request.platform.memory.mig_prj_xml:
         prj_path = request.output_root / request.staged_mig_prj_name
-        prj_path.write_text(request.mig_prj.read_text())
+        prj_path.write_text(request.platform.memory.mig_prj_xml)
         written.append(prj_path)
 
     for name, text in _shell_script_files(request, constraints=ddr_shell_constraints_xdc(request.platform)):
