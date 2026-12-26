@@ -125,7 +125,7 @@ They are independent groups, composed into a task's `ResolvedBuildConfig`
 only where a task needs them. The spec's own `platform` and `shell` fields
 are the backend labels (`vivado-xdma`, `xdma-ddr`) threaded into Vivado
 manifests. Keeping the hardware facts (`platform`) apart from those labels
-and the `backend` means the same physical dpv1 definition serves whichever
+and the `backend` means the same board definition serves whichever
 backend produced a bitstream.
 
 ## Backends: Vivado and yosys

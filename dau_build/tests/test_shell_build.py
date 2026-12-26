@@ -80,7 +80,7 @@ def test_manifest_packages_outputs_with_digests(tmp_path: Path) -> None:
     source = tmp_path / "core.sv"
     source.write_text("module core; endmodule\n")
 
-    manifest = shell_build_manifest(output_root, name="dpv1-bar-noc", source_paths=(source,), metadata={"wns_ns": 0.459, "build_status": "built"})
+    manifest = shell_build_manifest(output_root, name="probe-bar-noc", source_paths=(source,), metadata={"wns_ns": 0.459, "build_status": "built"})
 
     roles = sorted(artifact.role for artifact in manifest.artifacts)
     assert roles.count("bitstream") == 1
@@ -148,7 +148,7 @@ def test_task_execute_builds_and_writes_manifest(tmp_path: Path) -> None:
     result = BuildShellProjectTask(
         output_root=output_root,
         vivado=str(_fake_vivado(tmp_path)),
-        manifest_name="dpv1-test",
+        manifest_name="probe-test",
         metadata={"shell": "bar-noc"},
         execute=True,
     )(None)
@@ -202,7 +202,7 @@ def test_task_execute_records_a_timing_miss_and_refuses(tmp_path: Path) -> None:
     vivado.chmod(vivado.stat().st_mode | stat.S_IXUSR)
 
     with pytest.raises(BuildTimingError, match="timing-failed") as exc_info:
-        BuildShellProjectTask(output_root=output_root, vivado=str(vivado), manifest_name="dpv1-test", execute=True)(None)
+        BuildShellProjectTask(output_root=output_root, vivado=str(vivado), manifest_name="probe-test", execute=True)(None)
 
     manifest = load_artifact_manifest(output_root / SHELL_BUILD_MANIFEST_NAME)
     assert manifest.metadata["build_status"] == "timing-failed"
