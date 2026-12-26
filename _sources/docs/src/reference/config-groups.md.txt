@@ -141,15 +141,17 @@ known-good core byte for byte.
 
 `PlatformDefinition` is made of:
 
-- `ResourceBudget` (`lut`, `ff`, `bram36`, `dsp`).
+- `ResourceBudget` (`lut`, `ff`, `bram36`, `dsp`, and the part facts
+  `lutram`, `uram`, `dsp_multiplier_bits` that a model sizing a design
+  before it has cores reads).
 - `storage_tiers`, each a `StorageTier` (`name`, `technology`,
   `capacity_bytes`, `access`, `persistent`, `bandwidth_bytes_per_s`,
   `mig_prj`, `constraints_xdc`); `platform.memory` selects the active shared
   tier.
 - `HostLink` (`interface`, `pcie_lanes`, `xdma_personality`,
   `expected_link_width`, `expected_link_speed_gts`, `dma_knee_bytes`,
-  `job_tail_seconds`). The last two are measured on the host the board sits
-  in, so a board-on-host option sets them.
+  `job_tail_seconds`, `h2c_bytes_per_s`). The last three are measured on the
+  host the board sits in, so a board-on-host option sets them.
 - `calibration` (`PlatformCalibration`: `measured_on`, `proven_lane_count`,
   `overlap_batches`, `wide_front_out_width`): the board's measured
   design-point tuning, which pricing reads. A value the board has not
