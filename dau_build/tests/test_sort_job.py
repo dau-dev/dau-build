@@ -18,7 +18,7 @@ def _job(**overrides) -> SortJob:
 
 
 def test_the_engine_owns_both_masters_at_the_feed_width() -> None:
-    top = generate_sort_job_top_sv(_job(data_width=256, build_id=0x1234), platform_id="DPV2")
+    top = generate_sort_job_top_sv(_job(data_width=256, build_id=0x1234), platform_id="PRB2")
 
     assert "module dau_mm_sort_job #(" in top
     assert "parameter [31:0] LANE_COUNT = 32'd0," in top, "a sort design has no lanes to advertise"
@@ -35,7 +35,7 @@ def test_the_engine_owns_both_masters_at_the_feed_width() -> None:
 
 
 def test_the_sort_registers_sit_clear_of_a_scan_tops() -> None:
-    top = generate_sort_job_top_sv(_job(), platform_id="DPV2")
+    top = generate_sort_job_top_sv(_job(), platform_id="PRB2")
     regs, sort = RegisterLayout(), SortRegisterLayout()
 
     for name, offset in (
@@ -64,7 +64,7 @@ def test_the_sort_registers_sit_clear_of_a_scan_tops() -> None:
 
 
 def test_a_refused_handle_never_starts_the_engine() -> None:
-    top = generate_sort_job_top_sv(_job(), platform_id="DPV2")
+    top = generate_sort_job_top_sv(_job(), platform_id="PRB2")
 
     # the engine's start is raised in one place: after the third handle answers
     assert top.count("engine_start <= 1'b1;") == 1
@@ -81,8 +81,8 @@ def test_a_refused_handle_never_starts_the_engine() -> None:
 
 
 def test_a_64_bit_master_gets_the_high_half_of_a_handles_base() -> None:
-    narrow = generate_sort_job_top_sv(_job(), platform_id="DPV2")
-    wide = generate_sort_job_top_sv(_job(addr_width=64), platform_id="DPV2")
+    narrow = generate_sort_job_top_sv(_job(), platform_id="PRB2")
+    wide = generate_sort_job_top_sv(_job(addr_width=64), platform_id="PRB2")
 
     assert "ADDR_HANDLE_BASE_HIGH" not in narrow
     assert "ADDR_HANDLE_BASE_HIGH: handle_base[63:32] <= write_data[31:0];" in wide

@@ -307,7 +307,7 @@ def test_request_part_resolves_from_the_platform(tmp_path: Path) -> None:
 
     # a request without a board is REFUSED rather than resolved to one.
     # dau-build carries no board defaults: adopting one here would have
-    # synthesized and priced a dpv2 design for an Artix silently.
+    # synthesized and priced a Kintex-7 design for an Artix silently.
     with _pytest.raises(ValidationError):
         MmJobShellRequest(**common)
 
@@ -504,7 +504,7 @@ def test_wide_data_width_ddr_tcl_wires_split_masters(tmp_path) -> None:
 
 
 def test_a_flash_booting_platform_emits_its_spi_mcs() -> None:
-    """dpv2's resident path IS SPI flash: it never enumerates from a raw JTAG
+    """A Kintex-7 board's resident path IS SPI flash: it never enumerates from a raw JTAG
     bitstream write. A shell build that emits only a .bit therefore produces
     nothing that board can boot, so the mcs must come out of the same build."""
     from dau_build.mm_shell import _spi_cfgmem_tcl

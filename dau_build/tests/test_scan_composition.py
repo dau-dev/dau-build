@@ -62,22 +62,22 @@ def _sorted_scan_composition() -> ScanComposition:
 def test_bar_noc_top_matches_golden() -> None:
     """Byte-identity golden: the walker's output is pinned so no refactor
     can change a byte of the generated top unnoticed."""
-    assert generate_scan_composition_top_sv(_bar_noc_composition(), platform_id="DPV1") == (_FIXTURES / "bar_noc_4.v").read_text()
+    assert generate_scan_composition_top_sv(_bar_noc_composition(), platform_id="PRB1") == (_FIXTURES / "bar_noc_4.v").read_text()
 
 
 def test_sorted_scan_top_matches_golden() -> None:
-    assert generate_scan_composition_top_sv(_sorted_scan_composition(), platform_id="DPV1") == (_FIXTURES / "sorted_scan.v").read_text()
+    assert generate_scan_composition_top_sv(_sorted_scan_composition(), platform_id="PRB1") == (_FIXTURES / "sorted_scan.v").read_text()
 
 
 def test_platform_id_threads_into_the_identity_parameter() -> None:
     """The platform's wire id encodes little-endian into the top's PLATFORM_ID
-    parameter and overrides the identity block; the default is DPV1."""
-    default = generate_scan_composition_top_sv(_bar_noc_composition(), platform_id="DPV1")
-    assert "parameter [31:0] PLATFORM_ID = 32'h31565044," in default  # "DPV1"
+    parameter and overrides the identity block."""
+    default = generate_scan_composition_top_sv(_bar_noc_composition(), platform_id="PRB1")
+    assert "parameter [31:0] PLATFORM_ID = 32'h31425250," in default  # "PRB1"
     assert ".PLATFORM_ID(PLATFORM_ID)," in default
 
-    dpv2 = generate_scan_composition_top_sv(_bar_noc_composition(), platform_id="DPV2")
-    assert "parameter [31:0] PLATFORM_ID = 32'h32565044," in dpv2  # "DPV2"
+    other = generate_scan_composition_top_sv(_bar_noc_composition(), platform_id="PRB2")
+    assert "parameter [31:0] PLATFORM_ID = 32'h32425250," in other  # "PRB2"
 
     with pytest.raises(ValueError, match="1 to 4 ASCII bytes"):
         generate_scan_composition_top_sv(_bar_noc_composition(), platform_id="TOOLONG")
@@ -88,7 +88,7 @@ def test_capability_words_are_caller_data_and_default_to_unadvertised() -> None:
     the bitmaps default to zero (never a static advertisement), the lane
     count is always the composed lane count, and non-default words flow
     into the top parameters and the identity instance."""
-    default = generate_scan_composition_top_sv(_bar_noc_composition(), platform_id="DPV1")
+    default = generate_scan_composition_top_sv(_bar_noc_composition(), platform_id="PRB1")
     assert "    parameter [31:0] OPERATOR_BITMAP = 32'h00000000,\n" in default
     assert "    parameter [31:0] LANE_COUNT = 32'd4,\n" in default
     assert "    parameter [31:0] HOST_OPCODE_BITMAP = 32'h00000000,\n" in default
@@ -99,7 +99,7 @@ def test_capability_words_are_caller_data_and_default_to_unadvertised() -> None:
 
     composed = generate_scan_composition_top_sv(
         _bar_noc_composition().model_copy(update={"operator_bitmap": 0x1E, "host_opcode_bitmap": 0x20, "sort_capacity": 16, "build_id": 0xDEADBEEF}),
-        platform_id="DPV1",
+        platform_id="PRB1",
     )
     assert "    parameter [31:0] OPERATOR_BITMAP = 32'h0000001E,\n" in composed
     assert "    parameter [31:0] HOST_OPCODE_BITMAP = 32'h00000020,\n" in composed
@@ -112,8 +112,8 @@ def test_capability_words_are_caller_data_and_default_to_unadvertised() -> None:
 def test_generated_by_names_the_banner_only() -> None:
     """``generated_by`` swaps the generator name in the banner and changes
     nothing else — callers re-hosting the walker keep byte-identity."""
-    default = generate_scan_composition_top_sv(_bar_noc_composition(), platform_id="DPV1")
-    renamed = generate_scan_composition_top_sv(_bar_noc_composition(), generated_by="other.walker", platform_id="DPV1")
+    default = generate_scan_composition_top_sv(_bar_noc_composition(), platform_id="PRB1")
+    renamed = generate_scan_composition_top_sv(_bar_noc_composition(), generated_by="other.walker", platform_id="PRB1")
     differing = [(a, b) for a, b in zip(default.splitlines(), renamed.splitlines()) if a != b]
     assert differing == [
         (
@@ -173,7 +173,7 @@ def test_register_layout_defaults_place_the_lane_block() -> None:
 
 def test_register_layout_drives_the_emitted_localparams() -> None:
     composition = _bar_noc_composition().model_copy(update={"registers": RegisterLayout(lane_base=0x200, lane_stride=0x40)})
-    text = generate_scan_composition_top_sv(composition, platform_id="DPV1")
+    text = generate_scan_composition_top_sv(composition, platform_id="PRB1")
     assert "localparam [11:0] ADDR_LANE0_OUTPUT_ADDRESS = 12'h200;" in text
     assert "localparam [11:0] ADDR_LANE1_OUTPUT_ADDRESS = 12'h240;" in text
 
@@ -243,7 +243,7 @@ def _chained_composition() -> ScanComposition:
 
 
 def test_chain_stages_wire_front_to_terminal_in_order() -> None:
-    text = generate_scan_composition_top_sv(_chained_composition(), platform_id="DPV1")
+    text = generate_scan_composition_top_sv(_chained_composition(), platform_id="PRB1")
     # stage 0 consumes the lane front, stage 1 consumes stage 0, the
     # terminal core consumes stage 1
     assert "    dau_stage_filter chain_0_0 (" in text
@@ -263,7 +263,7 @@ def test_chain_stages_wire_front_to_terminal_in_order() -> None:
 
 
 def test_chain_status_mux_is_upstream_first() -> None:
-    text = generate_scan_composition_top_sv(_chained_composition(), platform_id="DPV1")
+    text = generate_scan_composition_top_sv(_chained_composition(), platform_id="PRB1")
     assert "assign unit_status_valid_0 = sink_status_valid_0 || filt_status_valid_0 || chain0_status_valid_0 || chain1_status_valid_0;" in text
     assert (
         "assign unit_status_error_0 = filt_status_valid_0 ? filt_status_error_0 : "
@@ -292,7 +292,7 @@ def test_filterless_chained_lane_muxes_chain_before_core() -> None:
             ),
         ),
     )
-    text = generate_scan_composition_top_sv(composition, platform_id="DPV1")
+    text = generate_scan_composition_top_sv(composition, platform_id="PRB1")
     assert "assign unit_status_valid_0 = sink_status_valid_0 || chain0_status_valid_0;" in text
     assert "assign chain0_status_ready_0 = unit_status_ready_0 && chain0_status_valid_0;" in text
     assert "assign sink_status_ready_0 = unit_status_ready_0 && !chain0_status_valid_0;" in text
@@ -312,7 +312,7 @@ def test_param_override_emits_on_the_core_and_param_less_stays_byte_identical() 
     before (the byte-identity goldens above pin that)."""
     # the exact "module sink_0 (" substring proves there is no #(...) wedged
     # between the module name and the instance name for a param-less core
-    param_free = generate_scan_composition_top_sv(_bar_noc_composition(), platform_id="DPV1")
+    param_free = generate_scan_composition_top_sv(_bar_noc_composition(), platform_id="PRB1")
     assert "    dau_bar_aggregation sink_0 (" in param_free
 
     membership = ScanComposition(
@@ -328,7 +328,7 @@ def test_param_override_emits_on_the_core_and_param_less_stays_byte_identical() 
             ),
         ),
     )
-    text = generate_scan_composition_top_sv(membership, platform_id="DPV1")
+    text = generate_scan_composition_top_sv(membership, platform_id="PRB1")
     assert "    dau_key_membership_filter #(\n        .KEY_SPACE(6000000)\n    ) chain_0_0 (" in text
     # the param-less terminal core carries no override
     assert "    dau_field_sum_aggregation sink_0 (" in text
@@ -348,20 +348,20 @@ def test_param_override_emits_on_partition_and_terminal_core_slots() -> None:
             ),
         ),
     )
-    text = generate_scan_composition_top_sv(composition, platform_id="DPV1")
+    text = generate_scan_composition_top_sv(composition, platform_id="PRB1")
     assert "    dau_key_filter #(\n        .KEY_SPACE(128)\n    ) partition_0 (" in text
     assert "    dau_terminal_core #(\n        .KEY_SPACE(2048)\n    ) sink_0 (" in text
 
 
 def test_param_override_emits_on_the_shared_partitioner() -> None:
     # a param-less shared partitioner emits only the derived NUM_PARTITIONS (byte-identical)
-    plain = generate_scan_composition_top_sv(_sorted_scan_composition(), platform_id="DPV1")
+    plain = generate_scan_composition_top_sv(_sorted_scan_composition(), platform_id="PRB1")
     assert "    dau_range_partitioner #(\n        .NUM_PARTITIONS(4)\n    ) partitioner (" in plain
     # custom params append after NUM_PARTITIONS
     with_params = _sorted_scan_composition().model_copy(
         update={"partitioner": CoreInstance(module="dau_range_partitioner", config={"cfg_splitters": "s"}, params={"KEY_SPACE": 4096})}
     )
-    text = generate_scan_composition_top_sv(with_params, platform_id="DPV1")
+    text = generate_scan_composition_top_sv(with_params, platform_id="PRB1")
     assert "    dau_range_partitioner #(\n        .NUM_PARTITIONS(4),\n        .KEY_SPACE(4096)\n    ) partitioner (" in text
 
 
@@ -370,15 +370,15 @@ def test_shared_partitioner_rejects_a_num_partitions_param_override() -> None:
         update={"partitioner": CoreInstance(module="dau_range_partitioner", config={"cfg_splitters": "s"}, params={"NUM_PARTITIONS": 8})}
     )
     with pytest.raises(ScanCompositionError, match="NUM_PARTITIONS is derived"):
-        generate_scan_composition_top_sv(composition, platform_id="DPV1")
+        generate_scan_composition_top_sv(composition, platform_id="PRB1")
 
 
 def test_param_less_goldens_are_untouched_by_the_param_channel() -> None:
     """The param channel adds a field that defaults empty: every existing
     golden must still match byte-for-byte (this repeats the golden asserts to
     pin them against the param-channel change explicitly)."""
-    assert generate_scan_composition_top_sv(_bar_noc_composition(), platform_id="DPV1") == (_FIXTURES / "bar_noc_4.v").read_text()
-    assert generate_scan_composition_top_sv(_sorted_scan_composition(), platform_id="DPV1") == (_FIXTURES / "sorted_scan.v").read_text()
+    assert generate_scan_composition_top_sv(_bar_noc_composition(), platform_id="PRB1") == (_FIXTURES / "bar_noc_4.v").read_text()
+    assert generate_scan_composition_top_sv(_sorted_scan_composition(), platform_id="PRB1") == (_FIXTURES / "sorted_scan.v").read_text()
     assert generate_scan_composition_sim_sv(_bar_noc_composition()) == (_FIXTURES / "bar_noc_4_sim.v").read_text()
 
 
@@ -406,7 +406,7 @@ def _front_unpacked_composition() -> ScanComposition:
 
 
 def test_front_unpack_wires_reader_through_unpacker_to_the_fanout() -> None:
-    text = generate_scan_composition_top_sv(_front_unpacked_composition(), platform_id="DPV1")
+    text = generate_scan_composition_top_sv(_front_unpacked_composition(), platform_id="PRB1")
     # the reader is unchanged: it still drives the scan_* stream
     assert ".stream_valid(scan_valid)," in text
     # the unpacker consumes the reader's scan_* stream ...
@@ -454,7 +454,7 @@ def _wide_front_composition() -> ScanComposition:
 def test_wide_front_widens_the_feed_and_threads_the_width_params() -> None:
     # the feed stream is declared at the front unpacker's OUT_WIDTH and both
     # width params land on their instances via the module-parameter channel
-    text = generate_scan_composition_top_sv(_wide_front_composition(), platform_id="DPV1")
+    text = generate_scan_composition_top_sv(_wide_front_composition(), platform_id="PRB1")
     assert "    wire feed_valid;\n    wire feed_ready;\n    wire [127:0] feed_data;\n    wire feed_last;\n" in text
     assert "dau_row_unpack #(\n        .OUT_WIDTH(128)\n    )" in text
     dispatcher_block = text.split("dau_key_mask_dispatcher #(")[1].split(");")[0]
@@ -526,7 +526,7 @@ def _load_phase_composition() -> ScanComposition:
 
 
 def test_load_phase_binding_emits_the_register_and_drives_cfg_load() -> None:
-    text = generate_scan_composition_top_sv(_load_phase_composition(), platform_id="DPV1")
+    text = generate_scan_composition_top_sv(_load_phase_composition(), platform_id="PRB1")
     # the register: declared, decoded at 0x084, reset to probe, readable
     assert "    reg load_phase;\n" in text
     assert "    localparam [11:0] ADDR_LOAD_PHASE = 12'h084;" in text
@@ -549,7 +549,7 @@ def test_load_phase_sim_harness_surfaces_the_register_as_a_port() -> None:
 def test_load_phase_free_composition_stays_byte_identical() -> None:
     # no load binding -> no register, no decl, no decode (the pinned goldens
     # already prove byte-identity; this pins the register's absence)
-    text = generate_scan_composition_top_sv(_bar_noc_composition(), platform_id="DPV1")
+    text = generate_scan_composition_top_sv(_bar_noc_composition(), platform_id="PRB1")
     assert "load_phase" not in text
     assert "ADDR_LOAD_PHASE" not in text
 
@@ -598,7 +598,7 @@ def test_load_phase_shape_rules_mirror_the_walker() -> None:
     # generators re-check a model-copied composition
     broken = _load_phase_composition().model_copy(update={"front_unpack": CoreInstance(module="dau_row_unpack", config=dict(_FRONT_UNPACK_CONFIG))})
     with pytest.raises(ScanCompositionError, match="front unpacker"):
-        generate_scan_composition_top_sv(broken, platform_id="DPV1")
+        generate_scan_composition_top_sv(broken, platform_id="PRB1")
 
 
 def test_generators_revalidate_a_model_copied_composition() -> None:
@@ -608,21 +608,21 @@ def test_generators_revalidate_a_model_copied_composition() -> None:
     wide_unpack = CoreInstance(module="dau_row_unpack", config=dict(_FRONT_UNPACK_CONFIG), params={"OUT_WIDTH": 128})
     broadcast_mismatch = _bar_noc_composition().model_copy(update={"front_unpack": wide_unpack})
     with pytest.raises(ScanCompositionError, match="needs a shared partitioner"):
-        generate_scan_composition_top_sv(broadcast_mismatch, platform_id="DPV1")
+        generate_scan_composition_top_sv(broadcast_mismatch, platform_id="PRB1")
     with pytest.raises(ScanCompositionError, match="needs a shared partitioner"):
         generate_scan_composition_sim_sv(broadcast_mismatch)
     narrow_fanout = _wide_front_composition().model_copy(update={"partitioner": CoreInstance(module="dau_key_mask_dispatcher")})
     with pytest.raises(ScanCompositionError, match="widths must agree"):
-        generate_scan_composition_top_sv(narrow_fanout, platform_id="DPV1")
+        generate_scan_composition_top_sv(narrow_fanout, platform_id="PRB1")
     with pytest.raises(ScanCompositionError, match="widths must agree"):
         generate_scan_composition_sim_sv(narrow_fanout)
     bad_width = _wide_front_composition().model_copy(update={"partitioner": CoreInstance(module="dau_key_mask_dispatcher", params={"IN_WIDTH": 96})})
     with pytest.raises(ScanCompositionError, match="IN_WIDTH must be one of"):
-        generate_scan_composition_top_sv(bad_width, platform_id="DPV1")
+        generate_scan_composition_top_sv(bad_width, platform_id="PRB1")
 
 
 def test_front_unpack_status_is_latched_and_folded_into_job_error() -> None:
-    text = generate_scan_composition_top_sv(_front_unpacked_composition(), platform_id="DPV1")
+    text = generate_scan_composition_top_sv(_front_unpacked_composition(), platform_id="PRB1")
     # the front-stage status close-out is consumed (ready tied high) ...
     assert "assign front_unpack_status_ready = 1'b1;" in text
     # ... latched sticky (the close-out is a one-cycle pulse) ...
@@ -655,7 +655,7 @@ def test_front_unpack_relaxes_the_length_grid_to_eight_bytes() -> None:
     # packed rows are one 8-byte word each, so a front-unpack composition
     # accepts an 8-byte length grid (an odd packed-row count would round to a
     # non-16-multiple length and be rejected on the 16-byte quad grid)
-    packed = generate_scan_composition_top_sv(_front_unpacked_composition(), platform_id="DPV1")
+    packed = generate_scan_composition_top_sv(_front_unpacked_composition(), platform_id="PRB1")
     assert "wire length_ok = (input_length_bytes != 32'd0) && (input_length_bytes[2:0] == 3'd0);" in packed
     assert ".LENGTH_ALIGN_BITS(3)" in packed
     assert "// the 8-byte row grid is enforced" in packed
@@ -664,7 +664,7 @@ def test_front_unpack_relaxes_the_length_grid_to_eight_bytes() -> None:
     assert "wire length_ok = (input_length_bytes != 32'd0) && (input_length_bytes[2:0] == 3'd0);" in packed_sim
     assert ".LENGTH_ALIGN_BITS(3)" in packed_sim
     # a front-unpack-less composition keeps the 16-byte quad grid
-    plain = generate_scan_composition_top_sv(_bar_noc_composition(), platform_id="DPV1")
+    plain = generate_scan_composition_top_sv(_bar_noc_composition(), platform_id="PRB1")
     assert "wire length_ok = (input_length_bytes != 32'd0) && (input_length_bytes[3:0] == 4'd0);" in plain
     assert ".LENGTH_ALIGN_BITS(4)" in plain
     assert "// the 16-byte row grid is enforced" in plain
@@ -674,7 +674,7 @@ def test_front_unpack_with_a_shared_partitioner_feeds_the_partitioner() -> None:
     composition = _sorted_scan_composition().model_copy(
         update={"front_unpack": CoreInstance(module="dau_row_unpack", config=dict(_FRONT_UNPACK_CONFIG))}
     )
-    text = generate_scan_composition_top_sv(composition, platform_id="DPV1")
+    text = generate_scan_composition_top_sv(composition, platform_id="PRB1")
     part_block = text.split(") partitioner (")[1].split(");")[0]
     assert ".input_valid(feed_valid)," in part_block
     assert ".input_last(feed_last)," in part_block
@@ -695,8 +695,8 @@ def test_front_unpack_absent_stays_byte_identical() -> None:
     """The front-unpack slot defaults to ``None``; every existing golden must
     still match byte-for-byte (the additive change never touches the
     front-unpack-less emission)."""
-    assert generate_scan_composition_top_sv(_bar_noc_composition(), platform_id="DPV1") == (_FIXTURES / "bar_noc_4.v").read_text()
-    assert generate_scan_composition_top_sv(_sorted_scan_composition(), platform_id="DPV1") == (_FIXTURES / "sorted_scan.v").read_text()
+    assert generate_scan_composition_top_sv(_bar_noc_composition(), platform_id="PRB1") == (_FIXTURES / "bar_noc_4.v").read_text()
+    assert generate_scan_composition_top_sv(_sorted_scan_composition(), platform_id="PRB1") == (_FIXTURES / "sorted_scan.v").read_text()
     assert generate_scan_composition_sim_sv(_bar_noc_composition()) == (_FIXTURES / "bar_noc_4_sim.v").read_text()
 
 
@@ -714,7 +714,7 @@ def _front_gearbox_composition() -> ScanComposition:
 
 
 def test_front_gearbox_wires_wide_reader_to_whole_record_dispatcher() -> None:
-    text = generate_scan_composition_top_sv(_front_gearbox_composition(), platform_id="DPV1")
+    text = generate_scan_composition_top_sv(_front_gearbox_composition(), platform_id="PRB1")
 
     assert "    wire geared_valid;\n    wire geared_ready;\n    wire [191:0] geared_data;\n    wire geared_last;\n" in text
     gearbox_block = text.split("dau_record_gearbox #(")[1].split(");")[0]
@@ -739,7 +739,7 @@ def test_front_gearbox_wires_wide_reader_to_whole_record_dispatcher() -> None:
 
 
 def test_front_gearbox_status_is_latched_and_folded_into_job_error() -> None:
-    text = generate_scan_composition_top_sv(_front_gearbox_composition(), platform_id="DPV1")
+    text = generate_scan_composition_top_sv(_front_gearbox_composition(), platform_id="PRB1")
 
     assert "assign front_gearbox_status_ready = 1'b1;" in text
     assert "    reg front_gearbox_error;\n    reg [7:0] front_gearbox_error_code;\n" in text
@@ -832,7 +832,7 @@ def _lane_sink_composition(config: dict[str, str]) -> ScanComposition:
 def test_sources_arm_interface_validation(tmp_path: Path) -> None:
     source = tmp_path / "lane_sink.sv"
     source.write_text(_CONFORMING_CORE)
-    text = generate_scan_composition_top_sv(_lane_sink_composition({"cfg_thing": "32'd7"}), sources=(source,), platform_id="DPV1")
+    text = generate_scan_composition_top_sv(_lane_sink_composition({"cfg_thing": "32'd7"}), sources=(source,), platform_id="PRB1")
     assert "lane_sink sink_0 (" in text
     assert ".cfg_thing(32'd7)," in text
 
@@ -841,7 +841,7 @@ def test_sources_reject_a_config_binding_typo(tmp_path: Path) -> None:
     source = tmp_path / "lane_sink.sv"
     source.write_text(_CONFORMING_CORE)
     with pytest.raises(ScanCompositionError, match=r"config binding 'cfg_thingz' is not an input port \(cfg ports: cfg_thing\)"):
-        generate_scan_composition_top_sv(_lane_sink_composition({"cfg_thingz": "32'd7"}), sources=(source,), platform_id="DPV1")
+        generate_scan_composition_top_sv(_lane_sink_composition({"cfg_thingz": "32'd7"}), sources=(source,), platform_id="PRB1")
 
 
 def test_sources_reject_a_missing_module(tmp_path: Path) -> None:
@@ -849,7 +849,7 @@ def test_sources_reject_a_missing_module(tmp_path: Path) -> None:
     source.write_text(_CONFORMING_CORE)
     composition = _lane_sink_composition({}).model_copy(update={"partitioner": CoreInstance(module="dau_absent_partitioner")})
     with pytest.raises(ScanCompositionError, match="dau_absent_partitioner.*not found"):
-        generate_scan_composition_top_sv(composition, sources=(source,), platform_id="DPV1")
+        generate_scan_composition_top_sv(composition, sources=(source,), platform_id="PRB1")
 
 
 def test_sim_generator_arms_the_same_interface_validation(tmp_path: Path) -> None:
@@ -880,7 +880,7 @@ def test_sources_validate_chain_stages(tmp_path: Path) -> None:
             )
         }
     )
-    text = generate_scan_composition_top_sv(chained, sources=(source,), platform_id="DPV1")
+    text = generate_scan_composition_top_sv(chained, sources=(source,), platform_id="PRB1")
     assert "lane_sink chain_0_0 (" in text
 
     with pytest.raises(ScanCompositionError, match=r"config binding 'cfg_typo' is not an input port"):
@@ -899,7 +899,7 @@ def test_sources_validate_chain_stages(tmp_path: Path) -> None:
                 }
             ),
             sources=(source,),
-            platform_id="DPV1",
+            platform_id="PRB1",
         )
 
     with pytest.raises(ScanCompositionError, match="dau_absent_stage.*not found"):
@@ -918,7 +918,7 @@ def test_sources_validate_chain_stages(tmp_path: Path) -> None:
                 }
             ),
             sources=(source,),
-            platform_id="DPV1",
+            platform_id="PRB1",
         )
 
 
@@ -927,7 +927,7 @@ def test_sources_reject_a_missing_count_port(tmp_path: Path) -> None:
     source.write_text(_CONFORMING_CORE)
     composition = _lane_sink_composition({}).model_copy(update={"lanes": (Lane(cores=(CoreInstance(module="lane_sink"),), count_port="bar_count"),)})
     with pytest.raises(ScanCompositionError, match="missing declared count port 'bar_count'"):
-        generate_scan_composition_top_sv(composition, sources=(source,), platform_id="DPV1")
+        generate_scan_composition_top_sv(composition, sources=(source,), platform_id="PRB1")
 
 
 def test_sources_validate_the_front_unpacker(tmp_path: Path) -> None:
@@ -937,18 +937,18 @@ def test_sources_validate_the_front_unpacker(tmp_path: Path) -> None:
     source = tmp_path / "lane_sink.sv"
     source.write_text(_CONFORMING_CORE)
     composition = _lane_sink_composition({}).model_copy(update={"front_unpack": CoreInstance(module="lane_sink", config={"cfg_thing": "32'd1"})})
-    text = generate_scan_composition_top_sv(composition, sources=(source,), platform_id="DPV1")
+    text = generate_scan_composition_top_sv(composition, sources=(source,), platform_id="PRB1")
     assert "lane_sink front_unpack (" in text
 
     with pytest.raises(ScanCompositionError, match=r"config binding 'cfg_typo' is not an input port"):
         generate_scan_composition_top_sv(
             composition.model_copy(update={"front_unpack": CoreInstance(module="lane_sink", config={"cfg_typo": "32'd1"})}),
             sources=(source,),
-            platform_id="DPV1",
+            platform_id="PRB1",
         )
     with pytest.raises(ScanCompositionError, match="dau_absent_unpacker.*not found"):
         generate_scan_composition_top_sv(
-            composition.model_copy(update={"front_unpack": CoreInstance(module="dau_absent_unpacker")}), sources=(source,), platform_id="DPV1"
+            composition.model_copy(update={"front_unpack": CoreInstance(module="dau_absent_unpacker")}), sources=(source,), platform_id="PRB1"
         )
 
 
@@ -963,7 +963,7 @@ def test_wide_data_width_splits_the_m_axi_into_wide_read_and_narrow_write() -> N
         partitioner=CoreInstance(module="dau_key_mask_dispatcher", params={"IN_WIDTH": 512}),
         data_width=512,
     )
-    sv = generate_scan_composition_top_sv(comp, platform_id="DPV1")
+    sv = generate_scan_composition_top_sv(comp, platform_id="PRB1")
     assert "M_AXI_R ARADDR" in sv and "M_AXI_W AWADDR" in sv
     assert "input wire [511:0] m_axi_r_rdata" in sv  # wide read
     assert "output wire [63:0] m_axi_w_wdata" in sv  # narrow write (records stay 64-bit)
@@ -996,7 +996,7 @@ def _wide_lane_composition() -> ScanComposition:
 def test_wide_lane_taps_the_wide_reader_directly() -> None:
     """A wide lane consumes whole reader beats through every chain stage,
     then emits standard 64-bit records to the unchanged writer."""
-    sv = generate_scan_composition_top_sv(_wide_lane_composition(), platform_id="DPV1")
+    sv = generate_scan_composition_top_sv(_wide_lane_composition(), platform_id="PRB1")
 
     assert "    assign filt_out_valid_0 = scan_valid;\n" in sv
     assert "    assign scan_ready = filt_out_ready_0;\n" in sv
@@ -1032,7 +1032,7 @@ def test_several_wide_lanes_share_the_beat_through_the_broadcast() -> None:
     lane = _wide_lane_composition().lanes[0]
     composition = ScanComposition(name="wide-lanes", module_name="dau_mm_wide_lanes_job", lanes=(lane, lane), data_width=512, wide_lane=True)
 
-    sv = generate_scan_composition_top_sv(composition, platform_id="DPV1")
+    sv = generate_scan_composition_top_sv(composition, platform_id="PRB1")
 
     assert "dau_stream_broadcast #(\n        .NUM_OUTPUTS(2),\n        .DATA_WIDTH(512)\n    ) broadcast (" in sv
     assert "wire [511:0] bcast_data;" in sv
@@ -1146,7 +1146,7 @@ def test_fused_chain_drains_mid_stage_close_outs_and_latches_their_errors() -> N
             ),
         ),
     )
-    sv = generate_scan_composition_top_sv(composition, platform_id="DPV1")
+    sv = generate_scan_composition_top_sv(composition, platform_id="PRB1")
 
     # the closing stages accept their own status the cycle it appears
     assert "assign chain0_status_ready_0 = 1'b1;" in sv
@@ -1194,7 +1194,7 @@ def test_a_chain_without_closing_stages_is_byte_identical() -> None:
             ),
         ),
     )
-    sv = generate_scan_composition_top_sv(silent, platform_id="DPV1")
+    sv = generate_scan_composition_top_sv(silent, platform_id="PRB1")
     assert "fused_err_0" not in sv
     assert "assign chain0_status_ready_0 = unit_status_ready_0 && chain0_status_valid_0;" in sv
 
@@ -1212,7 +1212,7 @@ def test_the_length_gate_follows_the_head_record_size() -> None:
             input_row_bytes=row_bytes,
             lanes=(Lane(cores=(CoreInstance(module="dau_field_sum_aggregation"),), count_port="aggregated_count"),),
         )
-        sv = generate_scan_composition_top_sv(composition, platform_id="DPV1")
+        sv = generate_scan_composition_top_sv(composition, platform_id="PRB1")
         bits = grid.bit_length() - 1
         assert f"input_length_bytes[{bits - 1}:0] == {bits}'d0" in sv, f"{row_bytes}B record wants a {grid}B grid"
 
@@ -1224,7 +1224,7 @@ def test_the_length_gate_follows_the_head_record_size() -> None:
                 input_row_bytes=12,
                 lanes=(Lane(cores=(CoreInstance(module="t"),), count_port="c"),),
             ),
-            platform_id="DPV1",
+            platform_id="PRB1",
         )
 
 
@@ -1243,7 +1243,7 @@ def test_the_sim_harness_gates_job_length_exactly_as_the_shell_top_does() -> Non
                 front_unpack=unpack,
                 lanes=(Lane(cores=(CoreInstance(module="dau_field_sum_aggregation"),), count_port="aggregated_count"),),
             )
-            top = generate_scan_composition_top_sv(composition, platform_id="DPV1")
+            top = generate_scan_composition_top_sv(composition, platform_id="PRB1")
             sim = generate_scan_composition_sim_sv(composition)
             bits = _length_align_bits(composition)
             gate = f"input_length_bytes[{bits - 1}:0] == {bits}'d0"
@@ -1259,13 +1259,13 @@ def test_a_geared_record_bus_must_be_a_size_the_rtl_can_elaborate() -> None:
     composition has to refuse first."""
     base = _front_gearbox_composition()
     with pytest.raises(ScanCompositionError, match="geared record bus"):
-        generate_scan_composition_top_sv(base.model_copy(update={"input_row_bytes": 136}), platform_id="DPV1")  # 17 words
+        generate_scan_composition_top_sv(base.model_copy(update={"input_row_bytes": 136}), platform_id="PRB1")  # 17 words
     # a size that is not whole words is already refused upstream, by the rule
     # that owns the invariant rather than by the record-range check
     with pytest.raises(ScanCompositionError, match="positive multiple of 8"):
-        generate_scan_composition_top_sv(base.model_copy(update={"input_row_bytes": 20}), platform_id="DPV1")
+        generate_scan_composition_top_sv(base.model_copy(update={"input_row_bytes": 20}), platform_id="PRB1")
     # the legal end of the range still composes
-    generate_scan_composition_top_sv(base.model_copy(update={"input_row_bytes": 128}), platform_id="DPV1")
+    generate_scan_composition_top_sv(base.model_copy(update={"input_row_bytes": 128}), platform_id="PRB1")
 
 
 def test_the_build_specs_are_frozen() -> None:
@@ -1301,8 +1301,8 @@ def test_a_wide_job_master_can_actually_reach_its_high_address_bits() -> None:
     narrow = _bar_noc_composition()
     wide = narrow.model_copy(update={"addr_width": 64})
 
-    narrow_sv = generate_scan_composition_top_sv(narrow, platform_id="DPV1")
-    wide_sv = generate_scan_composition_top_sv(wide, platform_id="DPV1")
+    narrow_sv = generate_scan_composition_top_sv(narrow, platform_id="PRB1")
+    wide_sv = generate_scan_composition_top_sv(wide, platform_id="PRB1")
 
     # the narrow design decodes only the low register, exactly as before
     assert "ADDR_INPUT_ADDRESS_LOW: input_address <= write_data[31:0];" in narrow_sv
@@ -1359,7 +1359,7 @@ def test_a_wide_lane_behind_a_packed_front_reads_the_UNPACKED_stream() -> None:
             ),
         )
     )
-    sv = generate_scan_composition_top_sv(composition, platform_id="DPV2")
+    sv = generate_scan_composition_top_sv(composition, platform_id="PRB2")
     assert f"wire [{slots * 128 - 1}:0] feed_data;" in sv
     assert f"wire [{slots * 128 - 1}:0] filt_out_data_0;" in sv, "the lane net must be the UNPACKED width"
     assert "assign filt_out_data_0 = feed_data;" in sv, "the lane must read the unpacker, not the reader"
@@ -1379,7 +1379,7 @@ def test_no_handle_table_is_the_default_and_leaves_the_top_untouched() -> None:
     composition that declares no capacity emits the same bytes it did before
     the table existed (the goldens above pin that), keeps the raw-address
     reader wiring, and mentions the table nowhere."""
-    text = generate_scan_composition_top_sv(_bar_noc_composition(), platform_id="DPV1")
+    text = generate_scan_composition_top_sv(_bar_noc_composition(), platform_id="PRB1")
     assert "wire unit_start = job_start && length_ok;" in text
     assert ".read_address(input_address)," in text
     assert "handle" not in text
@@ -1390,14 +1390,14 @@ def test_handle_table_top_matches_golden() -> None:
     """Byte-identity golden for the handle-table shape, table module
     included: the emitted file carries both the top and the table it
     instantiates, so no caller has to know to add a second source."""
-    assert generate_scan_composition_top_sv(_handle_table_composition(), platform_id="DPV1") == (_FIXTURES / "handle_table_scan.v").read_text()
+    assert generate_scan_composition_top_sv(_handle_table_composition(), platform_id="PRB1") == (_FIXTURES / "handle_table_scan.v").read_text()
 
 
 def test_a_handle_table_replaces_the_raw_job_address() -> None:
     """The whole point of the wiring: with a table the reader's address is
     the RESOLVED base, and the units start when the table answers rather
     than when the host writes JOB_CONTROL."""
-    text = generate_scan_composition_top_sv(_handle_table_composition(), platform_id="DPV1")
+    text = generate_scan_composition_top_sv(_handle_table_composition(), platform_id="PRB1")
     assert "wire unit_start = handle_go;" in text
     assert ".read_address(handle_resolved_base)," in text
     assert ".resolve_id(job_handle_id)," in text
@@ -1421,7 +1421,7 @@ def test_the_handle_aperture_sits_between_the_capability_and_lane_blocks() -> No
     lands above the capability block (which ends at 0x0D0) and below the lane
     block at 0x100. It stays clear of the 0x090-0x0A0 gap, which a static
     composed-pipeline shell already spends on its filter/map configuration."""
-    text = generate_scan_composition_top_sv(_handle_table_composition(), platform_id="DPV1")
+    text = generate_scan_composition_top_sv(_handle_table_composition(), platform_id="PRB1")
     assert "localparam [11:0] ADDR_HANDLE_INDEX = 12'h0D4;" in text
     assert "localparam [11:0] ADDR_HANDLE_BASE_LOW = 12'h0D8;" in text
     assert "localparam [11:0] ADDR_HANDLE_LENGTH = 12'h0E0;" in text
@@ -1441,7 +1441,7 @@ def test_a_wide_address_reaches_the_handle_table_high_half() -> None:
     high-half register or every allocation a host could name would sit below
     4 GiB -- the same trap the job address already had."""
     composition = _handle_table_composition().model_copy(update={"addr_width": 64})
-    text = generate_scan_composition_top_sv(composition, platform_id="DPV1")
+    text = generate_scan_composition_top_sv(composition, platform_id="PRB1")
     assert "localparam [11:0] ADDR_HANDLE_BASE_HIGH = 12'h0DC;" in text
     assert "ADDR_HANDLE_BASE_LOW: handle_base[31:0] <= write_data;" in text
     assert "ADDR_HANDLE_BASE_HIGH: handle_base[63:32] <= write_data[31:0];" in text
@@ -1453,13 +1453,13 @@ def test_install_and_free_are_pulses_not_levels() -> None:
     """A CONTROL write commits one operation. Held as a level, an install
     would reprogram the slot on every subsequent cycle -- including after
     the host had moved the staging registers on to the next allocation."""
-    text = generate_scan_composition_top_sv(_handle_table_composition(), platform_id="DPV1")
+    text = generate_scan_composition_top_sv(_handle_table_composition(), platform_id="PRB1")
     assert "            handle_install <= 1'b0;\n            handle_free <= 1'b0;\n" in text
     assert "ADDR_HANDLE_CONTROL: begin\n                        handle_install <= write_data[0];\n" in text
 
 
 def test_the_handle_table_module_is_emitted_beside_the_top() -> None:
-    text = generate_scan_composition_top_sv(_handle_table_composition(), platform_id="DPV1")
+    text = generate_scan_composition_top_sv(_handle_table_composition(), platform_id="PRB1")
     assert "module dau_shell_handle_table #(" in text
     assert "    parameter integer CAPACITY = 4,\n" in text
     assert "    parameter integer INDEX_WIDTH = 2,\n" in text
@@ -1527,7 +1527,7 @@ def test_the_handle_table_capacity_is_planned_and_refused() -> None:
     # over-capacity copy would emit an array the part cannot hold
     with pytest.raises(ScanCompositionError, match="handle_table_capacity must be between 0"):
         generate_scan_composition_top_sv(
-            _bar_noc_composition().model_copy(update={"handle_table_capacity": MAX_HANDLE_TABLE_CAPACITY + 1}), platform_id="DPV1"
+            _bar_noc_composition().model_copy(update={"handle_table_capacity": MAX_HANDLE_TABLE_CAPACITY + 1}), platform_id="PRB1"
         )
     with pytest.raises(ValidationError, match="handle_table_capacity must be between 0"):
         ScanComposition(
@@ -1614,7 +1614,7 @@ def _two_query_composition(**fields) -> ScanComposition:
 
 
 def test_a_config_register_replaces_the_literal_and_resets_to_it() -> None:
-    sv = generate_scan_composition_top_sv(_two_query_composition(), platform_id="DPV2")
+    sv = generate_scan_composition_top_sv(_two_query_composition(), platform_id="PRB2")
 
     # the port binds to its register; a port without one keeps its literal
     assert "        .cfg_constant0(chain_0_0_cfg_constant0),\n" in sv
@@ -1648,14 +1648,14 @@ def test_a_composition_without_config_registers_emits_as_before() -> None:
             ),
         }
     )
-    sv = generate_scan_composition_top_sv(stripped, platform_id="DPV2")
+    sv = generate_scan_composition_top_sv(stripped, platform_id="PRB2")
 
     assert "        .cfg_constant0(32'd8766),\n" in sv
     assert "12'h400" not in sv and "reg [31:0] chain_0_0" not in sv
 
 
 def test_lane_enable_gates_a_lane_out_of_the_job() -> None:
-    sv = generate_scan_composition_top_sv(_two_query_composition(lane_enable=True), platform_id="DPV2")
+    sv = generate_scan_composition_top_sv(_two_query_composition(lane_enable=True), platform_id="PRB2")
 
     assert "    localparam [11:0] ADDR_LANE_ENABLE = 12'h088;\n" in sv
     assert "    reg [1:0] lane_enable;\n" in sv
@@ -1699,7 +1699,7 @@ def test_a_load_image_passes_a_bypassing_front_to_the_one_lane_that_loads() -> N
     """The phase register drives the front's bypass and the load core's
     select. The lanes that load nothing are legal beside it because each has
     an enable, which a LOAD job clears."""
-    sv = generate_scan_composition_top_sv(_two_query_membership_composition(lane_enable=True), platform_id="DPV2")
+    sv = generate_scan_composition_top_sv(_two_query_membership_composition(lane_enable=True), platform_id="PRB2")
 
     assert "    reg load_phase;\n" in sv
     assert "        .cfg_bypass(load_phase),\n" in sv.split("dau_row_unpack")[1].split(");")[0]
@@ -1713,17 +1713,17 @@ def test_a_load_image_passes_a_bypassing_front_to_the_one_lane_that_loads() -> N
     assert plain.front_unpack is not None
     stray = plain.front_unpack.model_copy(update={"config": {**plain.front_unpack.config, "cfg_bypass": "load_phase"}})
     with pytest.raises(ScanCompositionError, match="but no lane loads an image"):
-        generate_scan_composition_top_sv(plain.model_copy(update={"front_unpack": stray}), platform_id="DPV2")
+        generate_scan_composition_top_sv(plain.model_copy(update={"front_unpack": stray}), platform_id="PRB2")
 
 
 def test_lane_enable_gates_a_single_wide_lane_and_a_partitioned_lane() -> None:
     single = _two_query_composition(lane_enable=True)
     single = single.model_copy(update={"lanes": single.lanes[:1]})
-    sv = generate_scan_composition_top_sv(single, platform_id="DPV2")
+    sv = generate_scan_composition_top_sv(single, platform_id="PRB2")
     assert "    assign filt_out_valid_0 = feed_valid && lane_enable[0];\n" in sv
     assert "    assign feed_ready = filt_out_ready_0 || !lane_enable[0];\n" in sv
 
-    sv = generate_scan_composition_top_sv(_chained_composition().model_copy(update={"lane_enable": True}), platform_id="DPV1")
+    sv = generate_scan_composition_top_sv(_chained_composition().model_copy(update={"lane_enable": True}), platform_id="PRB1")
     assert "    wire partition_ready_0;\n    assign bcast_ready[0] = partition_ready_0 || !lane_enable[0];\n" in sv
     assert "        .input_valid(bcast_valid[0] && lane_enable[0]),\n        .input_ready(partition_ready_0),\n" in sv
     assert "    assign bcast_ready[1] = filt_out_ready_1 || !lane_enable[1];\n" in sv
@@ -1745,11 +1745,11 @@ def test_config_register_and_lane_enable_refusals() -> None:
         (with_register("cfg_keep_constant", 0x400), "both decode 0x400"),
     ):
         with pytest.raises(ScanCompositionError, match=message):
-            generate_scan_composition_top_sv(composition, platform_id="DPV2")
+            generate_scan_composition_top_sv(composition, platform_id="PRB2")
     with pytest.raises(ScanCompositionError, match="lane_enable needs the broadcast"):
-        generate_scan_composition_top_sv(_sorted_scan_composition().model_copy(update={"lane_enable": True}), platform_id="DPV1")
+        generate_scan_composition_top_sv(_sorted_scan_composition().model_copy(update={"lane_enable": True}), platform_id="PRB1")
     narrow = _bar_noc_composition()
     with pytest.raises(ScanCompositionError, match="33 lanes do not fit"):
-        generate_scan_composition_top_sv(narrow.model_copy(update={"lanes": narrow.lanes[:1] * 33, "lane_enable": True}), platform_id="DPV1")
+        generate_scan_composition_top_sv(narrow.model_copy(update={"lanes": narrow.lanes[:1] * 33, "lane_enable": True}), platform_id="PRB1")
     with pytest.raises(ScanCompositionError, match="has no register aperture"):
         generate_scan_composition_sim_sv(narrow.model_copy(update={"lane_enable": True}))

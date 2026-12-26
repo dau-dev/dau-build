@@ -38,7 +38,7 @@ from dau_build.vivado_backend import (
 
 def _run_plan(plan: str, *, plan_fields=(), **model_values):
     """Run the hardware-plan task with plan=plans/<plan> and the packaged
-    dpv1 platform for host access (dau-build carries no board defaults);
+    bench platform for host access (dau-build carries no board defaults);
     plan_fields are plan.<k>=<v> overrides, the rest are model.<k> values."""
     return run_request_config(
         "task",
@@ -85,7 +85,7 @@ EXPECTED_LSPCI_ENDPOINT_SNIPPET = "endpoint_output=$(lspci -Dnn -d 10ee:9034 || 
 EXPECTED_LSPCI_ENDPOINT_RETRY_SNIPPET = f"for attempt in 1 2 3; do {EXPECTED_PCI_RESCAN_SCRIPT};"
 
 
-# the dpv1 bench facts, stated explicitly: dau-build carries no board
+# one board's bench facts, stated explicitly: dau-build carries no board
 # defaults, so tests exercising hardware steps supply their host access
 # (values identical to the retired code defaults — plan texts unchanged)
 DPV1_HOST_ACCESS: dict[str, Any] = {
@@ -105,7 +105,7 @@ def _bench_config(**overrides) -> "HardwareToolchainConfig":
     return HardwareToolchainConfig(**{**DPV1_HOST_ACCESS, **overrides})
 
 
-# the historical dpv1 overlay payload dau-build used to package as
+# the historical overlay payload dau-build used to package as
 # DEFAULT_OVERLAY_DEFINITION, kept test-local so the injection path retains
 # full byte-level coverage of the proven overlay/build/manifest texts
 _DPV1_SOURCE_MANAGEMENT_TCL = """set stale_dau_axil_source [get_files -quiet $dau_identity_axil_sv_legacy]
@@ -908,7 +908,7 @@ def test_task_prints_recovery_plan_without_running_privileged_commands() -> None
     lines = result.message.splitlines()
     assert lines[0] == "thunderbolt-hold\tdau-utils-pci-runtime-pm hold --pattern Xilinx --pattern 10ee:9034"
     assert lines[1:4] == [
-        # dpv1 fronts the privileged sysfs steps with sudo; the JTAG program runs as the user
+        # this board fronts the privileged sysfs steps with sudo; the JTAG program runs as the user
         "remove-endpoint\tsudo sh -c 'test ! -e /sys/bus/pci/devices/0000:01:00.0/remove || echo 1 > /sys/bus/pci/devices/0000:01:00.0/remove'",
         "program-volatile\topenFPGALoader -c digilent_hs2 /repo/projects/vivado-shell/project.runs/impl_1/Top_wrapper.bit",
         f"pci-rescan\tsudo sh -c '{EXPECTED_PCI_RESCAN_SCRIPT}'",
@@ -1499,7 +1499,7 @@ def test_undefined_overlay_definition_renders_overlay_less_texts() -> None:
 
 
 def test_no_packaged_overlay_payload_remains_in_source() -> None:
-    # the dpv1 payload lives with its owner (the dau integration package);
+    # the payload is kept by its owner (the dau integration package);
     # public dau-build carries neither the default nor its Tcl fragments
     assert not hasattr(vivado_backend, "DEFAULT_OVERLAY_DEFINITION")
     source = Path(vivado_backend.__file__).read_text()
@@ -1684,9 +1684,9 @@ def test_project_command_validation_requires_the_injected_definition_marker(tmp_
 def test_toolchain_config_composes_from_platform_host_access() -> None:
     from dau_build.tests.platform_fixtures import probe_platform
 
-    # dpv1's host_access config reproduces the proven bench facts exactly
+    # the board's host_access config reproduces the proven bench facts exactly
     # (spi_boot_buswidth and the part ride the platform, not host_access —
-    # supplied here; dpv1 also fronts its privileged PCIe steps with sudo)
+    # supplied here; the board also fronts its privileged PCIe steps with sudo)
     assert HardwareToolchainConfig.for_platform(probe_platform(), work_root=Path("/w")) == _bench_config(
         work_root=Path("/w"), spi_boot_buswidth=4, fpga_part="xc7k325tffg676-2", privilege_prefix=("sudo",)
     )
@@ -1852,7 +1852,7 @@ def test_host_access_is_explicit_about_bdfs_and_patterns() -> None:
     with pytest.raises(ValidationError):
         HostAccess(pci_id="10ee:9038", endpoint_bdf="0000:65:00.0")  # ty: ignore[missing-argument]  # the required fields are the point
 
-    # empty tuples are authoritative — never silently the dpv1 defaults
+    # empty tuples are authoritative — never silently one board's defaults
     bare = probe_platform()
     assert bare.host_access is not None
     bare = bare.model_copy(update={"host_access": bare.host_access.model_copy(update={"rescan_bdfs": (), "runtime_pm_patterns": ()})})
@@ -1860,7 +1860,7 @@ def test_host_access_is_explicit_about_bdfs_and_patterns() -> None:
     steps = recovery_plan(config)
     by_name = {step.name: step for step in steps}
     assert by_name["thunderbolt-hold"].argv == ("dau-utils-pci-runtime-pm", "hold")
-    # with no bridge bdfs the rescan is the bare global write (sudo-fronted on dpv1)
+    # with no bridge bdfs the rescan is the bare global write (sudo-fronted on this board)
     assert by_name["pci-rescan"].argv[-1] == "echo 1 > /sys/bus/pci/rescan"
 
 
@@ -2110,7 +2110,7 @@ def test_hardware_plan_task_privilege_prefix_is_cli_overridable(tmp_path: Path) 
             *model_overrides({"work_root": str(tmp_path), "manifest": str(_built_manifest(tmp_path)[0])}),
         ],
     )
-    # dpv1 defaults to sudo; the override clears it (already-root invocation)
+    # the board defaults to sudo; the override clears it (already-root invocation)
     assert "remove-endpoint\tsh -c" in result.message and "remove-endpoint\tsudo" not in result.message
 
 

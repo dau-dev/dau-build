@@ -104,8 +104,7 @@ because the image it loads is the board's fallback, not a build under test.
 To program a specific bitstream and run the endpoint check without building
 anything, use `validate-bitstream`. The driver smoke is injected, not built
 in: pass `plan.smoke_command=<cmd>`, or use a package-provided plan that
-injects one (the `dau` package's `plans/dpv1-validate-bitstream`, for
-example). With no command the plan ends at the endpoint check:
+injects one. With no command the plan ends at the endpoint check:
 
 ```bash
 dau-build task=tasks/hardware/hardware-plan \
