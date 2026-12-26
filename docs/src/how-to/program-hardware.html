@@ -256,8 +256,7 @@ because the image it loads is the board’s fallback, not a build under test.</p
 <p>To program a specific bitstream and run the endpoint check without building
 anything, use <code class="docutils literal notranslate"><span class="pre">validate-bitstream</span></code>. The driver smoke is injected, not built
 in: pass <code class="docutils literal notranslate"><span class="pre">plan.smoke_command=&lt;cmd&gt;</span></code>, or use a package-provided plan that
-injects one (the <code class="docutils literal notranslate"><span class="pre">dau</span></code> package’s <code class="docutils literal notranslate"><span class="pre">plans/dpv1-validate-bitstream</span></code>, for
-example). With no command the plan ends at the endpoint check:</p>
+injects one. With no command the plan ends at the endpoint check:</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>dau-build<span class="w"> </span><span class="nv">task</span><span class="o">=</span>tasks/hardware/hardware-plan<span class="w"> </span><span class="se">\</span>
 <span class="w">  </span><span class="nv">platform</span><span class="o">=</span>platforms/&lt;vendor&gt;/&lt;board&gt;<span class="w"> </span><span class="se">\</span>
 <span class="w">  </span><span class="nv">plan</span><span class="o">=</span>plans/validate-bitstream<span class="w"> </span><span class="se">\</span>

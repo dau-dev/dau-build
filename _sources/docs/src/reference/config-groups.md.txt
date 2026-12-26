@@ -177,7 +177,7 @@ known-good core byte for byte.
   `platform.host_access.<field>=`.
 
 The shell project requests (`MmJobShellRequest`, `MmDdrJobShellRequest`) take
-a `platform` and default to dpv1; `part` defaults from the platform.
+a required `platform`; `part` defaults from the platform.
 
 ## `host`
 

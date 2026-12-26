@@ -301,7 +301,10 @@ writes the Tcl plus a command-plan runner. Required: <code class="docutils liter
 into envelope reports, and flags drift from the envelope registered for the
 core. <code class="docutils literal notranslate"><span class="pre">model.clock_ports</span></code> maps clocks not named <code class="docutils literal notranslate"><span class="pre">clk</span></code> (an empty string
 means combinational: no constraint, no timing report). Package cores are
-rejected as synthesis tops.</p></li>
+rejected as synthesis tops. The measured points are also written to
+<code class="docutils literal notranslate"><span class="pre">&lt;output_root&gt;/points/&lt;part&gt;.yaml</span></code>, an option of dau-core’s <code class="docutils literal notranslate"><span class="pre">points</span></code> config
+group, so <code class="docutils literal notranslate"><span class="pre">--config-dir</span> <span class="pre">&lt;output_root&gt;</span> <span class="pre">'+points=[&lt;part&gt;]'</span></code> prices those cores
+on the part. Later runs into the same <code class="docutils literal notranslate"><span class="pre">output_root</span></code> add to the file.</p></li>
 </ul>
 <p>Mode: <strong>run</strong>.</p>
 </section>
