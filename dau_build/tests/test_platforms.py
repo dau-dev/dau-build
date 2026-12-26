@@ -112,6 +112,10 @@ def test_personality_emits_tcl_config_and_derives_link_width() -> None:
 def test_validation_rejects_bad_values() -> None:
     with pytest.raises(ValidationError, match="lut must be positive"):
         ResourceBudget(lut=0, ff=1, bram36=1, dsp=1)
+    with pytest.raises(ValidationError, match="lutram must be non-negative"):
+        ResourceBudget(lut=1, ff=1, bram36=1, dsp=1, lutram=-1)
+    with pytest.raises(ValidationError, match="dsp_multiplier_bits"):
+        ResourceBudget(lut=1, ff=1, bram36=1, dsp=1, dsp_multiplier_bits=(25, 0))
     with pytest.raises(ValidationError, match="pcie_lanes"):
         HostLink(interface="pcie-xdma", pcie_lanes=3)
     with pytest.raises(ValidationError, match="expected_link_width"):
@@ -399,8 +403,20 @@ def test_a_calibration_is_dated_and_validated() -> None:
 
 
 def test_host_link_measurements_are_validated() -> None:
-    link = HostLink(interface="pcie-xdma", pcie_lanes=4, dma_knee_bytes=15 << 20, job_tail_seconds=0.015)
+    link = HostLink(interface="pcie-xdma", pcie_lanes=4, dma_knee_bytes=15 << 20, job_tail_seconds=0.015, h2c_bytes_per_s=2_000_000_000)
     assert link.dma_knee_bytes == 15 << 20
-    for bad in ({"dma_knee_bytes": 0}, {"job_tail_seconds": -1.0}, {"job_tail_seconds": float("inf")}):
+    assert link.h2c_bytes_per_s == 2_000_000_000
+    for bad in ({"dma_knee_bytes": 0}, {"job_tail_seconds": -1.0}, {"job_tail_seconds": float("inf")}, {"h2c_bytes_per_s": 0}):
         with pytest.raises(ValidationError):
             HostLink(interface="pcie-xdma", pcie_lanes=4, **bad)
+
+
+def test_the_example_platform_states_the_facts_a_sizing_model_reads() -> None:
+    from dau_build.config import resolve_platform
+
+    probe = resolve_platform("platforms/example/probe")
+    assert probe.budget.lutram == 64_000
+    assert probe.budget.uram == 0
+    assert probe.budget.dsp_multiplier_bits == (25, 18)
+    assert probe.host_link.h2c_bytes_per_s == 2_000_000_000
+    assert probe.host_link.job_tail_seconds == 0.0005
