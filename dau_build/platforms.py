@@ -94,7 +94,13 @@ class XdmaPersonality(BaseModel):
 
 
 class ResourceBudget(BaseModel):
-    """Placeable capacity of a platform, in ``ResourceEnvelope`` units."""
+    """Placeable capacity of a platform, in ``ResourceEnvelope`` units.
+
+    ``lutram`` is how many of the LUTs can be distributed RAM, ``uram`` the
+    UltraRAM blocks, and ``dsp_multiplier_bits`` the signed operand widths
+    of one DSP slice. They are facts of the part that a model sizing a
+    design before it has cores needs, so a platform states them and no
+    code keeps a table of parts."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -102,12 +108,29 @@ class ResourceBudget(BaseModel):
     ff: int
     bram36: float
     dsp: int
+    lutram: int | None = None
+    uram: int = 0
+    dsp_multiplier_bits: tuple[int, int] | None = None
 
     @field_validator("lut", "ff", "bram36", "dsp")
     @classmethod
     def _positive(cls, value: float, info) -> float:
         if value <= 0:
             raise ValueError(f"resource budget {info.field_name} must be positive")
+        return value
+
+    @field_validator("lutram", "uram")
+    @classmethod
+    def _nonnegative(cls, value: int | None, info) -> int | None:
+        if value is not None and value < 0:
+            raise ValueError(f"resource budget {info.field_name} must be non-negative")
+        return value
+
+    @field_validator("dsp_multiplier_bits")
+    @classmethod
+    def _positive_operands(cls, value: tuple[int, int] | None) -> tuple[int, int] | None:
+        if value is not None and min(value) <= 0:
+            raise ValueError("dsp_multiplier_bits must be two positive widths")
         return value
 
 
@@ -134,16 +157,18 @@ class HostLink(BaseModel):
     expected_link_speed_gts: float | None = None
     # measured on the host the board sits in, so set by the board-on-host
     # option: below ``dma_knee_bytes`` a transfer is dominated by per-call
-    # overhead rather than the link rate, and ``job_tail_seconds`` is a job's
-    # setup plus the tail an overlapped runner cannot hide
+    # overhead rather than the link rate, ``job_tail_seconds`` is a job's
+    # setup plus the tail an overlapped runner cannot hide, and
+    # ``h2c_bytes_per_s`` is the host-to-card rate of a large transfer
     dma_knee_bytes: int | None = None
     job_tail_seconds: float | None = None
+    h2c_bytes_per_s: int | None = None
 
-    @field_validator("dma_knee_bytes")
+    @field_validator("dma_knee_bytes", "h2c_bytes_per_s")
     @classmethod
-    def _positive_knee(cls, value: int | None) -> int | None:
+    def _positive_when_set(cls, value: int | None, info) -> int | None:
         if value is not None and value <= 0:
-            raise ValueError("dma_knee_bytes must be positive when set")
+            raise ValueError(f"{info.field_name} must be positive when set")
         return value
 
     @field_validator("job_tail_seconds")

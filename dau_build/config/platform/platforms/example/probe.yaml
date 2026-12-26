@@ -61,6 +61,8 @@ budget:
   ff: 382600
   bram36: 415
   dsp: 810
+  lutram: 64000
+  dsp_multiplier_bits: [25, 18]
 
 ddr_staging:
   _target_: dau_build.platforms.DdrStaging
@@ -121,6 +123,8 @@ host_link:
   pcie_lanes: 8
   expected_link_width: 8
   expected_link_speed_gts: 5.0
+  h2c_bytes_per_s: 2000000000
+  job_tail_seconds: 0.0005
   # An illustrative personality, not a proven one. A real board's is
   # authoritative and byte-for-byte its bring-up core's value_src=user XCI
   # parameters -- quote every value so it survives ccflow's
