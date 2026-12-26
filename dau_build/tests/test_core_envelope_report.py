@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from dau_build.synthesize_cores import SynthesizeCoresTask
+from dau_build.synthesize_cores import CoreEnvelopeReport, SynthesizeCoresTask, write_points_option
 
 _UTIL_RPT = """
 +----------------------------+------+-------+-----------+-------+
@@ -191,3 +191,73 @@ def test_a_default_valued_parameter_need_not_be_spelled_out(tmp_path: Path) -> N
     report = SynthesizeCoresTask.parse_reports(core, output_root=tmp_path, part="xc7a200tfbg484-2", clock_period_ns=8.0, params={})
 
     assert report.registered_matches is True
+
+
+def _report(
+    name: str = "widget", *, lut: int = 10, wns_ns: float | None = 1.25, met: bool | None = True, measured_from: str = "1:abc"
+) -> CoreEnvelopeReport:
+    return CoreEnvelopeReport(name=name, module=f"dau_{name}", lut=lut, ff=20, bram36=0.5, dsp=1, wns_ns=wns_ns, met=met, measured_from=measured_from)
+
+
+def test_a_run_writes_its_points_as_a_config_option(tmp_path: Path) -> None:
+    import yaml
+
+    path = write_points_option(tmp_path, part="xc7z020clg400-1", clock_ns=8.0, runs=[(_report(), {"K": 8})])
+
+    assert path == tmp_path / "points" / "xc7z020clg400-1.yaml"
+    # the option composes at points.<part>, beside any other selected option
+    assert path.read_text().startswith("# @package points.xc7z020clg400-1\n")
+    option = yaml.safe_load(path.read_text())
+    assert option["_target_"] == "dau_core.cores.ResourcePoints"
+    assert option["cores"]["widget"] == {
+        "resources": [
+            {
+                "part": "xc7z020clg400-1",
+                "clock_ns": 8.0,
+                "timing": "met",
+                "wns_ns": 1.25,
+                "params": {"K": 8},
+                "lut": 10,
+                "ff": 20,
+                "bram36": 0.5,
+                "dsp": 1,
+            }
+        ],
+        "measured_from": "1:abc",
+    }
+
+
+def test_later_runs_add_points_and_replace_a_repeated_coordinate(tmp_path: Path) -> None:
+    import yaml
+
+    part = "xc7z020clg400-1"
+    write_points_option(tmp_path, part=part, clock_ns=8.0, runs=[(_report(), {"K": 8})])
+    write_points_option(tmp_path, part=part, clock_ns=8.0, runs=[(_report(lut=99), {"K": 16}), (_report("other"), {})])
+    write_points_option(tmp_path, part=part, clock_ns=5.0, runs=[(_report(wns_ns=-0.2, met=False), {"K": 8})])
+    path = write_points_option(tmp_path, part=part, clock_ns=8.0, runs=[(_report(lut=11), {"K": 8})])
+
+    cores = yaml.safe_load(path.read_text())["cores"]
+    assert sorted(cores) == ["other", "widget"]
+    points = {(point["clock_ns"], point["params"]["K"]): (point["lut"], point["timing"]) for point in cores["widget"]["resources"]}
+    assert points == {(8.0, 16): (99, "met"), (5.0, 8): (10, "violated"), (8.0, 8): (11, "met")}
+
+
+def test_points_from_other_hdl_are_dropped_when_a_core_is_measured_again(tmp_path: Path) -> None:
+    import yaml
+
+    part = "xc7z020clg400-1"
+    write_points_option(tmp_path, part=part, clock_ns=8.0, runs=[(_report(), {"K": 8})])
+    path = write_points_option(tmp_path, part=part, clock_ns=8.0, runs=[(_report(measured_from="1:def"), {"K": 16})])
+
+    widget = yaml.safe_load(path.read_text())["cores"]["widget"]
+    assert widget["measured_from"] == "1:def"
+    assert [point["params"] for point in widget["resources"]] == [{"K": 16}]
+
+
+def test_an_unclocked_point_records_no_clock(tmp_path: Path) -> None:
+    import yaml
+
+    path = write_points_option(tmp_path, part="xc7z020clg400-1", clock_ns=8.0, runs=[(_report(wns_ns=None, met=None), {})])
+
+    (point,) = yaml.safe_load(path.read_text())["cores"]["widget"]["resources"]
+    assert "clock_ns" not in point and "timing" not in point and "wns_ns" not in point

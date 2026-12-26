@@ -9,8 +9,9 @@ job clock), and writes the tcl + a command-plan runner under
 ``output_root``. With ``execute=true`` (where vivado is installed — the
 synthesis host) it runs the plan and parses each utilization/timing report
 into a resource-envelope summary, flagging drift against the envelope
-registered in the core registry. Envelope numbers enter the registry only
-from this task — never from hand-run synthesis.
+registered in the core registry, and records the points as an option of the
+``points`` config group under ``output_root``. Envelope numbers enter the
+registry only from this task — never from hand-run synthesis.
 
 Each report also carries ``measured_from``: the digest of the HDL closure
 the run actually read, which is what the registry records beside the numbers
@@ -35,7 +36,7 @@ from pydantic import Field, field_serializer, field_validator
 from dau_build.build_steps import BuildCallableModel, BuildStepError, BuildStepResult
 from dau_build.platforms import PlatformDefinition
 
-__all__ = ("CoreEnvelopeReport", "SynthesizeCoresTask")
+__all__ = ("CoreEnvelopeReport", "SynthesizeCoresTask", "write_points_option")
 
 _REGISTRY_PREFIX = "/dau-core/"
 _REGISTRY_GROUP = "dau-core"
@@ -233,6 +234,43 @@ def core_sources(definition, registries: tuple, *, root: Path) -> tuple[Path, ..
     return tuple(model.source_path(rendered_into=root / RENDER_DIRNAME) for model in ordered)
 
 
+def write_points_option(root: Path, *, part: str, clock_ns: float, runs: list[tuple[CoreEnvelopeReport, Mapping[str, int]]]) -> Path:
+    """Record measured points as ``<root>/points/<part>.yaml``, an option of
+    the ``points`` config group that dau-core reads (``ResourcePoints``).
+
+    ``root`` is then a config directory: ``--config-dir <root>
+    +points=<part>`` prices the measured cores on ``part`` without editing
+    the package that declares them. A later run into the same ``root`` adds
+    to the file and replaces a point measured again at the same coordinate.
+    """
+    import yaml
+
+    path = root / "points" / f"{part}.yaml"
+    cores = (yaml.safe_load(path.read_text()) or {}).get("cores", {}) if path.exists() else {}
+    for report, params in runs:
+        point: dict = {"part": part}
+        if report.wns_ns is not None:
+            point.update(clock_ns=clock_ns, timing="met" if report.met else "violated", wns_ns=report.wns_ns)
+        point.update(params=dict(params), lut=report.lut, ff=report.ff, bram36=report.bram36, dsp=report.dsp)
+        entry = cores.setdefault(report.name, {"resources": []})
+        if entry.get("measured_from") != report.measured_from:
+            # points measured from other HDL describe another circuit
+            entry["resources"] = []
+        if report.measured_from is not None:
+            entry["measured_from"] = report.measured_from
+        entry["resources"] = [
+            kept
+            for kept in entry["resources"]
+            if (kept["part"], kept.get("clock_ns"), kept["params"]) != (point["part"], point.get("clock_ns"), point["params"])
+        ] + [point]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        f"# @package points.{part}\n# Measured by dau-build task=tasks/build/synthesize-cores.\n"
+        + yaml.safe_dump({"_target_": "dau_core.cores.ResourcePoints", "cores": cores}, sort_keys=False)
+    )
+    return path
+
+
 def core_generics(definition, overrides: Mapping[str, int | str]) -> dict[str, int]:
     """The core's declared parameter defaults with ``overrides`` applied;
     an override of a parameter the core does not declare is rejected."""
@@ -318,6 +356,9 @@ class SynthesizeCoresTask(BuildCallableModel):
         reports = [
             self._run_and_parse(definition, script, part=part, clock_ns=clock_ns, root=root) for definition, script in zip(definitions, scripts)
         ]
+        points_path = write_points_option(
+            root, part=part, clock_ns=clock_ns, runs=[(report, self._generics(definition)) for report, definition in zip(reports, definitions)]
+        )
         drift = [report.name for report in reports if report.registered_matches is False]
         # a SEPARATE field from envelope_drift, because it answers a separate
         # question: the numbers can reproduce exactly while the registry still
@@ -335,7 +376,7 @@ class SynthesizeCoresTask(BuildCallableModel):
                 f"dau-build-synthesize-cores\tcores={','.join(d.name for d in definitions)} part={part} "
                 f"clock_ns={clock_ns} output_root={root} {summary} "
                 f"envelope_drift={','.join(drift) if drift else 'none'} "
-                f"measured_from_drift={','.join(stamp_drift) if stamp_drift else 'none'} status=synthesized"
+                f"measured_from_drift={','.join(stamp_drift) if stamp_drift else 'none'} points={points_path} status=synthesized"
             ),
         )
 
