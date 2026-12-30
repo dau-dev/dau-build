@@ -134,8 +134,85 @@ class ResourceBudget(BaseModel):
         return value
 
 
+class JtagAxiMasters(BaseModel):
+    """The bridge of a board with no PCIe endpoint: the vendor's JTAG to AXI
+    master (``xilinx.com:ip:jtag_axi``), reached over the programming cable
+    through the vendor's hardware server. A shell instantiates two, one for
+    the memory path and one for the register aperture, so the two keep the
+    separate address spaces a PCIe endpoint's BARs give them.
+
+    Both run from the board's oscillator: ``clock_hz`` is its frequency, and
+    the board's constraints place its pin on the ``board_clk`` port and
+    declare the clock. The link moves kilobytes a second, so a board with
+    this bridge demonstrates a design and does not race a host with it."""
+
+    model_config = ConfigDict(frozen=True)
+
+    clock_hz: int = Field(gt=0)
+
+    @field_validator("clock_hz")
+    @classmethod
+    def _whole_megahertz(cls, value: int) -> int:
+        if value % 1_000_000:
+            raise ValueError(f"clock_hz must be a whole number of MHz, got {value}")
+        return value
+
+
+class ProcessorSystem(BaseModel):
+    """The bridge of a board whose host is its own processor: the vendor's
+    processor-system IP (``vlnv``), configured by ``params`` (its
+    ``CONFIG.*`` properties, applied verbatim: DDR part and timing, MIO,
+    clocks, which AXI ports exist). The host reaches the register aperture
+    through the master port ``register_master`` at ``register_base`` in
+    the processor's address map, and the job reaches the processor's DDR
+    through a slave port the memory tier names (``StorageTier.processor_port``),
+    so no host master writes memory from the fabric.
+
+    The shell runs from the processor's fabric clock ``clock_pin``, which
+    ``params`` set to ``clock_hz``, and from its reset ``reset_pin``. The IPs
+    name their pins differently, so the pins are data too. The processor's
+    DDR and boot pins are fixed, and ``external_interfaces`` names the
+    interfaces the IP still wants as block design ports."""
+
+    model_config = ConfigDict(frozen=True)
+
+    vlnv: str = Field(min_length=1)
+    params: Mapping[str, str]
+    clock_hz: int = Field(gt=0)
+    clock_pin: str = Field(min_length=1)
+    reset_pin: str = Field(min_length=1)
+    register_master: str = Field(min_length=1)
+    register_clock_pin: str = Field(min_length=1)
+    register_base: int = Field(ge=0)
+    external_interfaces: tuple[str, ...] = ()
+
+    @field_validator("params")
+    @classmethod
+    def _freeze_params(cls, value: Mapping[str, str]) -> Mapping[str, str]:
+        if not value:
+            raise ValueError("a processor system needs its CONFIG parameters")
+        return MappingProxyType(dict(value))
+
+    @field_serializer("params")
+    def _serialize_params(self, value: Mapping[str, str]) -> dict[str, str]:
+        return dict(value)
+
+    @field_validator("clock_hz")
+    @classmethod
+    def _whole_megahertz(cls, value: int) -> int:
+        if value % 1_000_000:
+            raise ValueError(f"clock_hz must be a whole number of MHz, got {value}")
+        return value
+
+    def to_tcl_config(self, *, indent: str = "    ") -> str:
+        return " \\\n".join(f"{indent}CONFIG.{key} {{{value}}}" for key, value in self.params.items())
+
+
 class HostLink(BaseModel):
-    """The host interface, e.g. PCIe/XDMA.
+    """The host interface. A link carries its bridge one of three ways: an
+    ``xdma_personality`` with the ``pcie_lanes`` of a PCIe endpoint, the
+    ``jtag_axi`` masters of a board that has none, or the ``processor`` of a
+    board whose own processor is the host.
 
     ``pcie_lanes`` is the endpoint's electrical width;
     ``expected_link_width``/``expected_link_speed_gts`` are what the link
@@ -146,8 +223,10 @@ class HostLink(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     interface: str
-    pcie_lanes: int
+    pcie_lanes: int | None = None
     xdma_personality: XdmaPersonality = Field(default_factory=XdmaPersonality)
+    jtag_axi: JtagAxiMasters | None = None
+    processor: ProcessorSystem | None = None
     # an UltraScale endpoint takes the reference clock twice: its
     # transceivers on ``sys_clk_gt`` from the buffer's output and its logic
     # on ``sys_clk`` from the buffer's ODIV2. A 7-series endpoint has the one
@@ -159,10 +238,38 @@ class HostLink(BaseModel):
     # option: below ``dma_knee_bytes`` a transfer is dominated by per-call
     # overhead rather than the link rate, ``job_tail_seconds`` is a job's
     # setup plus the tail an overlapped runner cannot hide, and
-    # ``h2c_bytes_per_s`` is the host-to-card rate of a large transfer
+    # ``h2c_bytes_per_s`` is the host-to-card rate of a large transfer. A
+    # board whose processor is the host states them itself
     dma_knee_bytes: int | None = None
     job_tail_seconds: float | None = None
     h2c_bytes_per_s: int | None = None
+
+    @model_validator(mode="after")
+    def _one_bridge(self) -> HostLink:
+        others = [bridge for bridge in (self.jtag_axi, self.processor) if bridge is not None]
+        if not others:
+            if self.pcie_lanes is None:
+                raise ValueError("a host link needs pcie_lanes, or the jtag_axi masters or processor of a board with no PCIe endpoint")
+        elif len(others) > 1 or self.pcie_lanes is not None or self.xdma_personality.params:
+            raise ValueError("a host link carries one bridge: a PCIe endpoint (pcie_lanes, xdma_personality), jtag_axi masters or a processor")
+        return self
+
+    def axi_clock_mhz(self) -> int:
+        """The clock the bridge presents its AXI interfaces on: the board
+        oscillator of JTAG masters, the processor's fabric clock, else the
+        endpoint's ``axi_aclk``."""
+        if self.jtag_axi is not None:
+            return self.jtag_axi.clock_hz // 1_000_000
+        if self.processor is not None:
+            return self.processor.clock_hz // 1_000_000
+        return self.xdma_personality.axi_clock_mhz()
+
+    def axi_data_bits(self) -> int:
+        """The width of the bridge's memory-path AXI data bus: a JTAG
+        master's 32 bits (the IP's default), else the endpoint's."""
+        if self.jtag_axi is not None:
+            return 32
+        return self.xdma_personality.axi_data_bits()
 
     @field_validator("dma_knee_bytes", "h2c_bytes_per_s")
     @classmethod
@@ -187,8 +294,8 @@ class HostLink(BaseModel):
 
     @field_validator("pcie_lanes")
     @classmethod
-    def _valid_lane_width(cls, value: int) -> int:
-        if value not in _PCIE_LANE_WIDTHS:
+    def _valid_lane_width(cls, value: int | None) -> int | None:
+        if value is not None and value not in _PCIE_LANE_WIDTHS:
             raise ValueError(f"pcie_lanes must be one of {_PCIE_LANE_WIDTHS}, got {value}")
         return value
 
@@ -264,6 +371,20 @@ StorageTechnology = Literal["bram", "ddr", "spi-flash", "nvme", "sata"]
 StorageAccess = Literal["owned", "shared"]
 
 
+class ProcessorPort(BaseModel):
+    """The processor's DDR as a tier's controller: the slave port of the
+    link's ``ProcessorSystem`` that the job's masters reach it through
+    (``interface``, clocked on ``clock_pin``), and the address segment of
+    the DDR behind that port (``segment``, relative to the processor cell).
+    The host sees the same DDR as its own memory."""
+
+    model_config = ConfigDict(frozen=True)
+
+    interface: str = Field(min_length=1)
+    clock_pin: str = Field(min_length=1)
+    segment: str = Field(min_length=1)
+
+
 class Ddr4Controller(BaseModel):
     """An UltraScale DDR4 memory controller (``xilinx.com:ip:ddr4``) as data:
     ``params`` are its ``CONFIG.*`` properties, applied verbatim. This
@@ -306,10 +427,11 @@ class StorageTier(BaseModel):
     back private single-cycle arenas; ``shared`` tiers sit behind handle-based
     transactions. Far technologies are schema-legal and HDL-absent until their
     tripwire fires (STORAGE_AND_NOC.md). A DDR tier carries its controller one
-    of two ways: ``mig_prj_xml`` (the text of a 7-series MIG project, which
-    also owns pin placement) or ``ddr4`` (an UltraScale DDR4 controller).
-    Either way the platform option holds the whole configuration and no
-    file sits beside it.
+    of three ways: ``mig_prj_xml`` (the text of a 7-series MIG project, which
+    also owns pin placement), ``ddr4`` (an UltraScale DDR4 controller) or
+    ``processor_port`` (the DDR of the processor that is the host link's
+    bridge). Each way the platform option holds the whole configuration and
+    no file sits beside it.
     ``constraints_xdc`` carries the memory system's additions to the board
     pin constraints: IOSTANDARDs for the controller reference clock and
     calibration LEDs beside a MIG project, the full pin placement for a
@@ -325,13 +447,31 @@ class StorageTier(BaseModel):
     bandwidth_bytes_per_s: int | None = Field(default=None, gt=0)
     mig_prj_xml: str | None = None
     ddr4: Ddr4Controller | None = None
+    processor_port: ProcessorPort | None = None
     constraints_xdc: str = ""
 
     @model_validator(mode="after")
     def _one_controller(self) -> StorageTier:
-        if self.mig_prj_xml and self.ddr4 is not None:
-            raise ValueError(f"storage tier {self.name!r} carries both a mig_prj_xml and a ddr4 controller")
+        carried = [
+            name
+            for name, present in (
+                ("a mig_prj_xml", bool(self.mig_prj_xml)),
+                ("a ddr4 controller", self.ddr4 is not None),
+                ("a processor_port", self.processor_port is not None),
+            )
+            if present
+        ]
+        if len(carried) > 1:
+            raise ValueError(f"storage tier {self.name!r} carries {' and '.join(carried)}: a tier has one controller")
         return self
+
+    def mig_reference_clock_hz(self) -> int:
+        """The reference clock the MIG project is configured for, from its
+        ``InputClkFreq`` (MHz)."""
+        match = re.search(r"<InputClkFreq>\s*([0-9.]+)\s*</InputClkFreq>", self.mig_prj_xml or "")
+        if match is None:
+            raise ValueError(f"storage tier {self.name!r}: cannot read the reference clock from the MIG project's InputClkFreq")
+        return round(float(match.group(1)) * 1e6)
 
 
 class DdrStaging(BaseModel):
@@ -575,7 +715,7 @@ class PlatformDefinition(BaseModel):
         to price and rate-model against; ``job_clock_mhz`` alone cannot
         answer that question because ``None`` there means "unconverted", not
         "unknown"."""
-        return self.job_clock_mhz or self.host_link.xdma_personality.axi_clock_mhz()
+        return self.job_clock_mhz or self.host_link.axi_clock_mhz()
 
     @field_validator("name", "part")
     @classmethod

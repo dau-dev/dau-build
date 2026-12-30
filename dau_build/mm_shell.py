@@ -1,11 +1,12 @@
 """Memory-mapped job shell project generation, for whatever board is composed.
 
 Emits the Vivado project Tcl, pin constraints, and the lane-swizzle
-implementation hook for an XDMA memory-mapped job shell. Every board fact --
-part, XDMA personality, pin constraints, lane-to-GT-channel mapping, memory
-system -- arrives as the caller's ``PlatformDefinition``; this module holds
-none and defaults to none. A board here would be one this library silently
-built for.
+implementation hook for a memory-mapped job shell. Every board fact --
+part, host link (an XDMA personality, the JTAG masters of a board with no
+PCIe endpoint, or the processor of a board that is its own host), pin
+constraints, lane-to-GT-channel mapping, memory system -- arrives as the caller's ``PlatformDefinition``; this module holds none
+and defaults to none. A board here would be one this library silently built
+for.
 
 The rules that ARE general, learned on hardware and paid for in bring-up:
 
@@ -23,12 +24,13 @@ The rules that ARE general, learned on hardware and paid for in bring-up:
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from pathlib import Path
 
 from ccflow import BaseModel
 from pydantic import ConfigDict, model_validator
 
-from dau_build.platforms import PlatformDefinition, WidthTier
+from dau_build.platforms import JtagAxiMasters, PlatformDefinition, ProcessorSystem, WidthTier
 
 
 class MmJobShellRequest(BaseModel):
@@ -70,6 +72,15 @@ class MmJobShellRequest(BaseModel):
     # Performance_ExplorePostRoutePhysOpt, ...); None keeps Vivado's default
     impl_strategy: str | None = None
 
+    @model_validator(mode="after")
+    def _bridge_writes_the_staging(self) -> MmJobShellRequest:
+        if self.platform.host_link.processor is not None:
+            raise ValueError(
+                f"platform {self.platform.name!r}: the block RAM shell is staged by the bridge's memory master, and a processor "
+                "bridge has none; its memory is the processor's DDR, so use the DDR shell"
+            )
+        return self
+
     @property
     def resolved_part(self) -> str:
         """The FPGA part the project builds with: the explicit ``part``
@@ -86,8 +97,11 @@ class MmDdrJobShellRequest(BaseModel):
     its MIG project (``mig_prj_xml``), written into the project beside the
     build script; there the XADC feeds the controller's temperature
     compensation and is host-readable in the upper half of the AXI-Lite BAR.
-    An UltraScale tier carries its ``ddr4`` controller configuration. The
-    register aperture is the same either way."""
+    An UltraScale tier carries its ``ddr4`` controller configuration. A
+    ``processor_port`` tier is the DDR of the processor that is the host
+    link's bridge: the host holds it as its own memory, so only the job's
+    masters reach it from the fabric. The register aperture is the same
+    every way."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -118,9 +132,20 @@ class MmDdrJobShellRequest(BaseModel):
     @model_validator(mode="after")
     def _memory_carries_its_controller(self) -> MmDdrJobShellRequest:
         memory = self.platform.memory
-        if memory.ddr4 is None and not memory.mig_prj_xml:
+        if memory.technology != "bram" and memory.ddr4 is None and not memory.mig_prj_xml and memory.processor_port is None:
             raise ValueError(
                 f"platform {self.platform.name!r} memory tier {memory.name!r} carries no mig_prj_xml and no ddr4 controller; the DDR shell needs one"
+            )
+        if (memory.processor_port is None) != (self.platform.host_link.processor is None):
+            raise ValueError(
+                f"platform {self.platform.name!r} memory tier {memory.name!r}: a processor bridge has no memory master in the fabric, "
+                "so its host reaches only the processor's DDR, and that DDR is reached only through the processor; "
+                "the host link's processor and the tier's processor_port come together"
+            )
+        if memory.mig_prj_xml and re.search(r"<XADC_En>\s*Enabled\s*</XADC_En>", memory.mig_prj_xml):
+            raise ValueError(
+                f"platform {self.platform.name!r} memory tier {memory.name!r}: its MIG project enables the controller's own XADC; "
+                "the shell instantiates the XADC and feeds the controller's temperature input, so the project must set XADC_En to Disabled"
             )
         return self
 
@@ -234,13 +259,172 @@ def _places_port(constraints: str, port: str) -> bool:
     return re.search(rf"get_ports\s+\{{?{re.escape(port)}\b", constraints) is not None
 
 
+@dataclass(frozen=True)
+class _HostBridge:
+    """What a shell wires to, whatever connects the host: the block design
+    Tcl that creates the bridge, its memory-path and register masters with
+    their address spaces, and the clock and reset the shell runs from (Tcl
+    object expressions, since a clock may be a pin or a port). A bridge whose
+    host holds the memory itself has no memory master and no memory space,
+    and no BRAM shell banner, since that shell refuses it.
+    ``register_base`` is where the register space puts the aperture's
+    window."""
+
+    name: str
+    clock_name: str
+    bram_banner: str
+    ddr_banner: str
+    cells: str
+    memory_master: str | None
+    register_master: str
+    memory_space: str | None
+    register_space: str
+    clock: str
+    reset: str
+    register_base: int = 0
+
+
+def _host_bridge(platform: PlatformDefinition) -> _HostBridge:
+    """The bridge the platform's host link selects."""
+    if platform.host_link.jtag_axi is not None:
+        return _jtag_axi_bridge(platform.host_link.jtag_axi)
+    if platform.host_link.processor is not None:
+        return _processor_bridge(platform.host_link.processor)
+    return _xdma_bridge(platform)
+
+
+def _xdma_bridge(platform: PlatformDefinition) -> _HostBridge:
+    """The PCIe front end, carrying the platform's COMPLETE XDMA
+    personality: a board's proven parameter set goes in verbatim, never
+    reduced to the subset that looks load-bearing."""
+    xdma_config = platform.host_link.xdma_personality.to_tcl_config()
+    if platform.host_link.split_reference_clock:
+        reference_clock = (
+            "connect_bd_net [get_bd_pins refclk_buf/IBUF_OUT] [get_bd_pins xdma_0/sys_clk_gt]\n"
+            "connect_bd_net [get_bd_pins refclk_buf/IBUF_DS_ODIV2] [get_bd_pins xdma_0/sys_clk]"
+        )
+    else:
+        reference_clock = "connect_bd_net [get_bd_pins refclk_buf/IBUF_OUT] [get_bd_pins xdma_0/sys_clk]"
+    # CLKREQ# and the link LED are pins some boards have: each port exists
+    # where the board's constraints place it, since a port with no pin is
+    # one the tools place themselves
+    clkreq_cell = board_ports = ""
+    if _constrains_port(platform, "pcie_clkreq_l"):
+        clkreq_cell = (
+            "set clkreq_low [create_bd_cell -type ip -vlnv xilinx.com:ip:xlconstant clkreq_low]\n"
+            "set_property -dict [list CONFIG.CONST_VAL {0} CONFIG.CONST_WIDTH {1}] $clkreq_low\n"
+        )
+        board_ports += (
+            "set clkreq_port [create_bd_port -dir O -from 0 -to 0 pcie_clkreq_l]\nconnect_bd_net [get_bd_pins clkreq_low/dout] $clkreq_port\n"
+        )
+    if _constrains_port(platform, "LED_M2"):
+        board_ports += "set led_port [create_bd_port -dir O -from 0 -to 0 LED_M2]\nconnect_bd_net [get_bd_pins xdma_0/user_lnk_up] $led_port\n"
+    cells = f"""set xdma_0 [create_bd_cell -type ip -vlnv xilinx.com:ip:xdma xdma_0]
+set_property -dict [list \\
+{xdma_config} \\
+] $xdma_0
+
+set refclk_buf [create_bd_cell -type ip -vlnv xilinx.com:ip:util_ds_buf refclk_buf]
+set_property CONFIG.C_BUF_TYPE {{IBUFDSGTE}} $refclk_buf
+{clkreq_cell}
+make_bd_intf_pins_external [get_bd_intf_pins xdma_0/pcie_mgt]
+set_property name pcie_mgt [get_bd_intf_ports pcie_mgt_0]
+set pcie_clkin [create_bd_intf_port -mode Slave -vlnv xilinx.com:interface:diff_clock_rtl:1.0 pcie_clkin]
+set_property CONFIG.FREQ_HZ {{100000000}} $pcie_clkin
+connect_bd_intf_net $pcie_clkin [get_bd_intf_pins refclk_buf/CLK_IN_D]
+set pci_reset [create_bd_port -dir I -type rst pci_reset]
+set_property CONFIG.POLARITY {{ACTIVE_LOW}} $pci_reset
+connect_bd_net $pci_reset [get_bd_pins xdma_0/sys_rst_n]
+{board_ports}{reference_clock}
+"""
+    return _HostBridge(
+        name="XDMA",
+        clock_name="axi_aclk",
+        bram_banner="# DAU MM job shell: XDMA (memory-mapped, the board's proven PCIe personality)\n# with BRAM staging at the stream-job contract addresses.",
+        ddr_banner="# DAU MM DDR job shell: XDMA (memory-mapped, the board's proven PCIe\n# personality) with DDR staging behind the memory controller.",
+        cells=cells,
+        memory_master="xdma_0/M_AXI",
+        register_master="xdma_0/M_AXI_LITE",
+        memory_space="xdma_0/M_AXI",
+        register_space="xdma_0/M_AXI_LITE",
+        clock="[get_bd_pins xdma_0/axi_aclk]",
+        reset="[get_bd_pins xdma_0/axi_aresetn]",
+    )
+
+
+def _jtag_axi_bridge(masters: JtagAxiMasters) -> _HostBridge:
+    """Two JTAG to AXI masters on the board clock: ``jtag_mem`` for the
+    memory path and ``jtag_reg`` (AXI4-Lite) for the register aperture. The
+    link has no reset pin, so a reset block releases the shell once after
+    configuration: its external reset is active low and held high."""
+    cells = f"""set board_clk [create_bd_port -dir I -type clk -freq_hz {masters.clock_hz} board_clk]
+set jtag_mem [create_bd_cell -type ip -vlnv xilinx.com:ip:jtag_axi jtag_mem]
+set jtag_reg [create_bd_cell -type ip -vlnv xilinx.com:ip:jtag_axi jtag_reg]
+set_property CONFIG.PROTOCOL {{2}} $jtag_reg
+set link_high [create_bd_cell -type ip -vlnv xilinx.com:ip:xlconstant link_high]
+set_property -dict [list CONFIG.CONST_VAL {{1}} CONFIG.CONST_WIDTH {{1}}] $link_high
+set link_rst [create_bd_cell -type ip -vlnv xilinx.com:ip:proc_sys_reset link_rst]
+connect_bd_net [get_bd_pins link_high/dout] [get_bd_pins link_rst/ext_reset_in] [get_bd_pins link_rst/dcm_locked]
+connect_bd_net $board_clk [get_bd_pins link_rst/slowest_sync_clk] [get_bd_pins jtag_mem/aclk] [get_bd_pins jtag_reg/aclk]
+connect_bd_net [get_bd_pins link_rst/peripheral_aresetn] [get_bd_pins jtag_mem/aresetn] [get_bd_pins jtag_reg/aresetn]
+"""
+    return _HostBridge(
+        name="JTAG",
+        clock_name="board clock",
+        bram_banner="# DAU MM job shell: JTAG to AXI masters on the board clock\n# with BRAM staging at the stream-job contract addresses.",
+        ddr_banner="# DAU MM DDR job shell: JTAG to AXI masters on the board clock\n# with staging behind the memory controller.",
+        cells=cells,
+        memory_master="jtag_mem/M_AXI",
+        register_master="jtag_reg/M_AXI",
+        memory_space="jtag_mem/Data",
+        register_space="jtag_reg/Data",
+        clock="[get_bd_ports board_clk]",
+        reset="[get_bd_pins link_rst/peripheral_aresetn]",
+    )
+
+
+def _processor_bridge(processor: ProcessorSystem) -> _HostBridge:
+    """The processor system, carrying its COMPLETE configuration, as the
+    bridge: the host is the processor's own cores, which reach the register
+    aperture through its master port and keep the shared memory as their
+    own DDR, so the bridge has no memory master. The shell runs from the
+    processor's fabric clock, and a reset block synchronizes the processor's
+    fabric reset to it."""
+    external = "".join(
+        f"make_bd_intf_pins_external [get_bd_intf_pins ps_0/{interface}]\nset_property name {interface} [get_bd_intf_ports {interface}_0]\n"
+        for interface in processor.external_interfaces
+    )
+    cells = f"""set ps_0 [create_bd_cell -type ip -vlnv {processor.vlnv} ps_0]
+set_property -dict [list \\
+{processor.to_tcl_config()} \\
+] $ps_0
+{external}set ps_rst [create_bd_cell -type ip -vlnv xilinx.com:ip:proc_sys_reset ps_rst]
+connect_bd_net [get_bd_pins ps_0/{processor.clock_pin}] [get_bd_pins ps_0/{processor.register_clock_pin}] [get_bd_pins ps_rst/slowest_sync_clk]
+connect_bd_net [get_bd_pins ps_0/{processor.reset_pin}] [get_bd_pins ps_rst/ext_reset_in]
+"""
+    return _HostBridge(
+        name="processor",
+        clock_name="fabric clock",
+        bram_banner="",
+        ddr_banner="# DAU MM DDR job shell: the processor system as the host bridge, with\n# staging in the processor's DDR behind its slave port.",
+        cells=cells,
+        memory_master=None,
+        register_master=f"ps_0/{processor.register_master}",
+        memory_space=None,
+        register_space="ps_0/Data",
+        clock=f"[get_bd_pins ps_0/{processor.clock_pin}]",
+        reset="[get_bd_pins ps_rst/peripheral_aresetn]",
+        register_base=processor.register_base,
+    )
+
+
 def _mig_7series_controller_tcl(request: MmDdrJobShellRequest) -> str:
     """The 7-series memory controller and the XADC that feeds its
     temperature compensation. Resets follow the proven wiring: ``sys_rst``
     and ``aresetn`` tied high, calibration status on LED_A4."""
-    # the XADC rides axi_aclk; its DCLK setting follows the personality
-    # (125 on a Gen1 x4 personality, 250 on a Gen2 x8 one)
-    xadc_dclk_mhz = request.platform.host_link.xdma_personality.axi_clock_mhz()
+    # the XADC rides the host bridge's clock; its DCLK setting follows the
+    # link (125 on a Gen1 x4 personality, 250 on a Gen2 x8 one)
+    xadc_dclk_mhz = request.platform.host_link.axi_clock_mhz()
     return f"""
 # memory controller from the vendored proven configuration; the .prj owns
 # the DDR3 and sys_clk pin placement
@@ -253,7 +437,7 @@ set_property -dict [list \\
 ] $mig_0
 
 set sys_clk [create_bd_intf_port -mode Slave -vlnv xilinx.com:interface:diff_clock_rtl:1.0 sys_clk]
-set_property CONFIG.FREQ_HZ {{200000000}} $sys_clk
+set_property CONFIG.FREQ_HZ {{{request.platform.memory.mig_reference_clock_hz()}}} $sys_clk
 connect_bd_intf_net $sys_clk [get_bd_intf_pins mig_0/SYS_CLK]
 make_bd_intf_pins_external [get_bd_intf_pins mig_0/DDR3]
 set_property name DDR3 [get_bd_intf_ports DDR3_0]
@@ -314,6 +498,33 @@ connect_bd_net [get_bd_pins ddr4_rst/peripheral_aresetn] [get_bd_pins ddr4_0/c0_
 {calib_led}"""
 
 
+def _bram_memory_tcl(request: MmDdrJobShellRequest, bridge: _HostBridge) -> str:
+    """The shared memory of a board with no memory controller: block RAM
+    behind one AXI BRAM controller on the host bridge's clock, as wide as
+    the platform's widest tier. The tier's capacity is the mapped range."""
+    return f"""
+# shared memory in block RAM: the board has no memory controller
+set mem_ctrl [create_bd_cell -type ip -vlnv xilinx.com:ip:axi_bram_ctrl mem_ctrl]
+set_property -dict [list CONFIG.DATA_WIDTH {{{max(request.platform.width_tiers)}}} CONFIG.SINGLE_PORT_BRAM {{1}}] $mem_ctrl
+set mem [create_bd_cell -type ip -vlnv xilinx.com:ip:blk_mem_gen mem]
+set_property CONFIG.use_bram_block {{BRAM_Controller}} $mem
+connect_bd_intf_net [get_bd_intf_pins mem_ctrl/BRAM_PORTA] [get_bd_intf_pins mem/BRAM_PORTA]
+connect_bd_net {bridge.clock} [get_bd_pins mem_ctrl/s_axi_aclk]
+connect_bd_net {bridge.reset} [get_bd_pins mem_ctrl/s_axi_aresetn]
+"""
+
+
+def _processor_memory_tcl(request: MmDdrJobShellRequest, bridge: _HostBridge) -> str:
+    """The shared memory of a processor bridge: the processor's own DDR,
+    behind the slave port the tier names, clocked with the bridge."""
+    port = request.platform.memory.processor_port
+    assert port is not None, "the caller selects this memory"
+    return f"""
+# shared memory is the processor's DDR, through its slave port on the bridge's clock
+connect_bd_net {bridge.clock} [get_bd_pins ps_0/{port.clock_pin}]
+"""
+
+
 def _placeholder_guard_tcl(platform: PlatformDefinition) -> str:
     """A hard refusal at the top of a placeholder board's project script: the
     project may be generated and inspected, but any build attempt — through
@@ -331,34 +542,9 @@ def _placeholder_guard_tcl(platform: PlatformDefinition) -> str:
     )
 
 
-def _project_preamble_tcl(request, *, banner: str) -> str:
-    """Shared create_project/add_files/constraints/XDMA-BD preamble: every
-    shell starts from the platform's PCIe front end, carrying its COMPLETE
-    XDMA personality: a board's proven parameter set goes in verbatim, never
-    reduced to the subset that looks load-bearing."""
-    platform = request.platform
-    xdma_config = platform.host_link.xdma_personality.to_tcl_config()
-    if platform.host_link.split_reference_clock:
-        reference_clock = (
-            "connect_bd_net [get_bd_pins refclk_buf/IBUF_OUT] [get_bd_pins xdma_0/sys_clk_gt]\n"
-            "connect_bd_net [get_bd_pins refclk_buf/IBUF_DS_ODIV2] [get_bd_pins xdma_0/sys_clk]"
-        )
-    else:
-        reference_clock = "connect_bd_net [get_bd_pins refclk_buf/IBUF_OUT] [get_bd_pins xdma_0/sys_clk]"
-    # CLKREQ# and the link LED are pins some boards have: each port exists
-    # where the board's constraints place it, since a port with no pin is
-    # one the tools place themselves
-    clkreq_cell = board_ports = ""
-    if _constrains_port(platform, "pcie_clkreq_l"):
-        clkreq_cell = (
-            "set clkreq_low [create_bd_cell -type ip -vlnv xilinx.com:ip:xlconstant clkreq_low]\n"
-            "set_property -dict [list CONFIG.CONST_VAL {0} CONFIG.CONST_WIDTH {1}] $clkreq_low\n"
-        )
-        board_ports += (
-            "set clkreq_port [create_bd_port -dir O -from 0 -to 0 pcie_clkreq_l]\nconnect_bd_net [get_bd_pins clkreq_low/dout] $clkreq_port\n"
-        )
-    if _constrains_port(platform, "LED_M2"):
-        board_ports += "set led_port [create_bd_port -dir O -from 0 -to 0 LED_M2]\nconnect_bd_net [get_bd_pins xdma_0/user_lnk_up] $led_port\n"
+def _project_preamble_tcl(request, *, banner: str, bridge: _HostBridge) -> str:
+    """Shared create_project/add_files/constraints preamble: every shell
+    starts from the platform's host bridge."""
     generated_paths = tuple(request.output_root / name for name, _ in request.generated_sources)
     # A core that `include`s a header needs that header IN THE PROJECT, not
     # merely on an include path: Vivado refuses with "Given include File
@@ -400,41 +586,25 @@ set_property PROCESSING_ORDER EARLY [get_files "$origin_dir/constraints.xdc"]
 
 create_bd_design Top
 
-set xdma_0 [create_bd_cell -type ip -vlnv xilinx.com:ip:xdma xdma_0]
-set_property -dict [list \\
-{xdma_config} \\
-] $xdma_0
-
-set refclk_buf [create_bd_cell -type ip -vlnv xilinx.com:ip:util_ds_buf refclk_buf]
-set_property CONFIG.C_BUF_TYPE {{IBUFDSGTE}} $refclk_buf
-{clkreq_cell}
-make_bd_intf_pins_external [get_bd_intf_pins xdma_0/pcie_mgt]
-set_property name pcie_mgt [get_bd_intf_ports pcie_mgt_0]
-set pcie_clkin [create_bd_intf_port -mode Slave -vlnv xilinx.com:interface:diff_clock_rtl:1.0 pcie_clkin]
-set_property CONFIG.FREQ_HZ {{100000000}} $pcie_clkin
-connect_bd_intf_net $pcie_clkin [get_bd_intf_pins refclk_buf/CLK_IN_D]
-set pci_reset [create_bd_port -dir I -type rst pci_reset]
-set_property CONFIG.POLARITY {{ACTIVE_LOW}} $pci_reset
-connect_bd_net $pci_reset [get_bd_pins xdma_0/sys_rst_n]
-{board_ports}{reference_clock}
-
+{bridge.cells}
 set dau_job [create_bd_cell -type module -reference {request.top_module} {request.top_module}_0]
 """
 
 
-def _job_clock_domain_tcl(request) -> str:
+def _job_clock_domain_tcl(request, bridge: _HostBridge) -> str:
     """The job clock domain, emitted when the platform sets ``job_clock_mhz``:
-    an MMCM (clk_wiz) derives the job clock from the XDMA's ``axi_aclk`` (7-series
-    has no BUFGCE_DIV and the XDMA offers no divided user clock), and
-    proc_sys_reset synchronizes ``axi_aresetn`` into the job domain. The AXI
-    clock conversion itself happens inside the smartconnects (the structure a
-    DDR shell already proves against the memory controller's ui_clk)."""
+    an MMCM (clk_wiz) derives the job clock from the host bridge's clock (the
+    XDMA's ``axi_aclk``: 7-series has no BUFGCE_DIV and the XDMA offers no
+    divided user clock), and proc_sys_reset synchronizes the bridge's reset
+    into the job domain. The AXI clock conversion itself happens inside the
+    smartconnects (the structure a DDR shell already proves against the
+    memory controller's ui_clk)."""
     platform = request.platform
     job_mhz = platform.job_clock_mhz
-    axi_mhz = platform.host_link.xdma_personality.axi_clock_mhz()
+    axi_mhz = platform.host_link.axi_clock_mhz()
     return f"""
-# job clock domain: job logic runs at {job_mhz} MHz behind the XDMA's
-# {axi_mhz} MHz axi_aclk (platform job_clock_mhz) — MMCM-derived job clock,
+# job clock domain: job logic runs at {job_mhz} MHz behind the {bridge.name}'s
+# {axi_mhz} MHz {bridge.clock_name} (platform job_clock_mhz) — MMCM-derived job clock,
 # reset synchronized by proc_sys_reset (its ext_reset_in polarity propagates
 # from axi_aresetn's ACTIVE_LOW), clock conversion in the smartconnects
 set job_clk [create_bd_cell -type ip -vlnv xilinx.com:ip:clk_wiz job_clk]
@@ -445,10 +615,10 @@ set_property -dict [list \\
     CONFIG.USE_RESET {{false}} \\
 ] $job_clk
 set job_rst [create_bd_cell -type ip -vlnv xilinx.com:ip:proc_sys_reset job_rst]
-connect_bd_net [get_bd_pins xdma_0/axi_aclk] [get_bd_pins job_clk/clk_in1]
+connect_bd_net {bridge.clock} [get_bd_pins job_clk/clk_in1]
 connect_bd_net [get_bd_pins job_clk/clk_out1] [get_bd_pins job_rst/slowest_sync_clk]
 connect_bd_net [get_bd_pins job_clk/locked] [get_bd_pins job_rst/dcm_locked]
-connect_bd_net [get_bd_pins xdma_0/axi_aresetn] [get_bd_pins job_rst/ext_reset_in]
+connect_bd_net {bridge.reset} [get_bd_pins job_rst/ext_reset_in]
 """
 
 
@@ -562,32 +732,53 @@ def mm_ddr_job_shell_project_tcl(request: MmDdrJobShellRequest) -> str:
     # re-run the tier gate here: model_copy(update=) skips validators, so a
     # copied request could otherwise carry a width the platform refuses
     request.check_width_tier()
-    preamble = _project_preamble_tcl(
-        request,
-        banner=(
-            "# DAU MM DDR job shell: XDMA (memory-mapped, the board's proven PCIe\n# personality) with DDR staging behind the memory controller."
-        ),
-    )
+    bridge = _host_bridge(request.platform)
+    preamble = _project_preamble_tcl(request, banner=bridge.ddr_banner, bridge=bridge)
     convert = request.platform.job_clock_mhz is not None
-    job_domain = _job_clock_domain_tcl(request) if convert else ""
+    job_domain = _job_clock_domain_tcl(request, bridge) if convert else ""
+    memory_clk: str | None
     if request.platform.memory.ddr4 is not None:
         controller = _ddr4_controller_tcl(request)
         memory_axi, memory_clk, memory_seg = "ddr4_0/C0_DDR4_S_AXI", "ddr4_0/c0_ddr4_ui_clk", "ddr4_0/C0_DDR4_MEMORY_MAP/C0_DDR4_ADDRESS_BLOCK"
+        xadc = False
+    elif request.platform.memory.technology == "bram":
+        controller = _bram_memory_tcl(request, bridge)
+        memory_axi, memory_clk, memory_seg = "mem_ctrl/S_AXI", None, "mem_ctrl/S_AXI/Mem0"
+        xadc = False
+    elif (port := request.platform.memory.processor_port) is not None:
+        controller = _processor_memory_tcl(request, bridge)
+        memory_axi, memory_clk, memory_seg = f"ps_0/{port.interface}", None, f"ps_0/{port.segment}"
         xadc = False
     else:
         controller = _mig_7series_controller_tcl(request)
         memory_axi, memory_clk, memory_seg = "mig_0/S_AXI", "mig_0/ui_clk", "mig_0/memmap/memaddr"
         xadc = True
-    smc_clocks = "3" if convert else "2"
-    # the job master(s): one shared M_AXI at 64, split read/write at wider tiers
-    if request.data_width == 64:
-        smc_num_si = "2"
-        job_master_connects = f"connect_bd_intf_net [get_bd_intf_pins {request.top_module}_0/M_AXI] [get_bd_intf_pins smc/S01_AXI]"
+    # the smartconnect's clocks: the bridge's, the memory controller's when
+    # it has its own, and the job's when it is converted
+    memory_clk_connect = f"connect_bd_net [get_bd_pins {memory_clk}] [get_bd_pins smc/aclk1]" if memory_clk else ""
+    job_clk_index = 2 if memory_clk else 1
+    smc_clocks = str(job_clk_index + 1 if convert else job_clk_index)
+    # the job master(s) after the bridge's memory master, when it has one:
+    # one shared M_AXI at 64, split read/write at wider tiers
+    job_masters = ("M_AXI",) if request.data_width == 64 else ("M_AXI_R", "M_AXI_W")
+    first_job_si = 0 if bridge.memory_master is None else 1
+    smc_num_si = str(first_job_si + len(job_masters))
+    job_master_connects = "\n".join(
+        f"connect_bd_intf_net [get_bd_intf_pins {request.top_module}_0/{master}] [get_bd_intf_pins smc/S{first_job_si + index:02d}_AXI]"
+        for index, master in enumerate(job_masters)
+    )
+    if bridge.memory_master is None:
+        smc_comment = "# one memory-side smartconnect: the job master(s) alone, since the host\n# reaches this memory as its own"
+        bridge_memory_connect = bridge_memory_assign = ""
     else:
-        smc_num_si = "3"
-        job_master_connects = (
-            f"connect_bd_intf_net [get_bd_intf_pins {request.top_module}_0/M_AXI_R] [get_bd_intf_pins smc/S01_AXI]\n"
-            f"connect_bd_intf_net [get_bd_intf_pins {request.top_module}_0/M_AXI_W] [get_bd_intf_pins smc/S02_AXI]"
+        smc_comment = (
+            f"# one memory-side smartconnect: {bridge.name} (128-bit) and the job master (64-bit)\n"
+            "# into the controller's 128-bit S_AXI, bridging 125 MHz -> ui_clk"
+        )
+        bridge_memory_connect = f"connect_bd_intf_net [get_bd_intf_pins {bridge.memory_master}] [get_bd_intf_pins smc/S00_AXI]\n"
+        bridge_memory_assign = (
+            f"assign_bd_address -offset 0x00000000 -range 0x{request.ddr_bytes:08X} "
+            f"-target_address_space [get_bd_addr_spaces {bridge.memory_space}] [get_bd_addr_segs {memory_seg}] -force\n"
         )
     _assign = (
         "assign_bd_address -offset 0x00000000 -range 0x{bytes:08X} "
@@ -605,7 +796,7 @@ def mm_ddr_job_shell_project_tcl(request: MmDdrJobShellRequest) -> str:
     xadc_rst_sink = " [get_bd_pins xadc_0/s_axi_aresetn]" if xadc else ""
     xadc_assign = (
         f"assign_bd_address -offset 0x{request.xadc_window_offset:08X} -range 0x00010000 "
-        "-target_address_space [get_bd_addr_spaces xdma_0/M_AXI_LITE] [get_bd_addr_segs xadc_0/s_axi_lite/*] -force\n"
+        f"-target_address_space [get_bd_addr_spaces {bridge.register_space}] [get_bd_addr_segs xadc_0/s_axi_lite/*] -force\n"
         if xadc
         else ""
     )
@@ -613,7 +804,7 @@ def mm_ddr_job_shell_project_tcl(request: MmDdrJobShellRequest) -> str:
     top_rst_sink = "" if convert else f" \\\n    [get_bd_pins {request.top_module}_0/s_axi_aresetn]"
     job_wiring = (
         (
-            f"connect_bd_net [get_bd_pins job_clk/clk_out1] [get_bd_pins smc/aclk2] [get_bd_pins smc_lite/aclk1] "
+            f"connect_bd_net [get_bd_pins job_clk/clk_out1] [get_bd_pins smc/aclk{job_clk_index}] [get_bd_pins smc_lite/aclk1] "
             f"[get_bd_pins {request.top_module}_0/s_axi_aclk]\n"
             f"connect_bd_net [get_bd_pins job_rst/peripheral_aresetn] [get_bd_pins {request.top_module}_0/s_axi_aresetn]\n"
         )
@@ -621,31 +812,28 @@ def mm_ddr_job_shell_project_tcl(request: MmDdrJobShellRequest) -> str:
         else ""
     )
     staging = f"""{job_domain}{controller}
-# one memory-side smartconnect: XDMA (128-bit) and the job master (64-bit)
-# into the controller's 128-bit S_AXI, bridging 125 MHz -> ui_clk
+{smc_comment}
 set smc [create_bd_cell -type ip -vlnv xilinx.com:ip:smartconnect smc]
 set_property -dict [list CONFIG.NUM_SI {{{smc_num_si}}} CONFIG.NUM_MI {{1}} CONFIG.NUM_CLKS {{{smc_clocks}}}] $smc
-connect_bd_intf_net [get_bd_intf_pins xdma_0/M_AXI] [get_bd_intf_pins smc/S00_AXI]
-{job_master_connects}
+{bridge_memory_connect}{job_master_connects}
 connect_bd_intf_net [get_bd_intf_pins smc/M00_AXI] [get_bd_intf_pins {memory_axi}]
 
 # the proven shell routes M_AXI_LITE through an interconnect, never directly
 # into a register block; smc_lite mirrors that (pipelined, spec-strict
-# handshakes between the XDMA AXI-Lite master and the module reference)
+# handshakes between the {bridge.name} AXI-Lite master and the module reference)
 set smc_lite [create_bd_cell -type ip -vlnv xilinx.com:ip:smartconnect smc_lite]
 set_property -dict [list {smc_lite_config}] $smc_lite
-connect_bd_intf_net [get_bd_intf_pins xdma_0/M_AXI_LITE] [get_bd_intf_pins smc_lite/S00_AXI]
+connect_bd_intf_net [get_bd_intf_pins {bridge.register_master}] [get_bd_intf_pins smc_lite/S00_AXI]
 connect_bd_intf_net [get_bd_intf_pins smc_lite/M00_AXI] [get_bd_intf_pins {request.top_module}_0/S_AXI]
 {xadc_lite}
-connect_bd_net [get_bd_pins xdma_0/axi_aclk] \\
+connect_bd_net {bridge.clock} \\
     [get_bd_pins smc/aclk] [get_bd_pins smc_lite/aclk]{xadc_clk_sink}{top_clk_sink}
-connect_bd_net [get_bd_pins {memory_clk}] [get_bd_pins smc/aclk1]
-connect_bd_net [get_bd_pins xdma_0/axi_aresetn] \\
+{memory_clk_connect}
+connect_bd_net {bridge.reset} \\
     [get_bd_pins smc/aresetn] [get_bd_pins smc_lite/aresetn]{xadc_rst_sink}{top_rst_sink}
 {job_wiring}
-assign_bd_address -offset 0x00000000 -range 0x{request.ddr_bytes:08X} -target_address_space [get_bd_addr_spaces xdma_0/M_AXI] [get_bd_addr_segs {memory_seg}] -force
-{job_master_addr_assigns}
-assign_bd_address -offset 0x{request.register_window_offset:08X} -range 0x00001000 -target_address_space [get_bd_addr_spaces xdma_0/M_AXI_LITE] [get_bd_addr_segs {request.top_module}_0/S_AXI/*] -force
+{bridge_memory_assign}{job_master_addr_assigns}
+assign_bd_address -offset 0x{bridge.register_base + request.register_window_offset:08X} -range 0x00001000 -target_address_space [get_bd_addr_spaces {bridge.register_space}] [get_bd_addr_segs {request.top_module}_0/S_AXI/*] -force
 {xadc_assign}
 """
     return preamble + staging + _build_postamble_tcl(request)
@@ -689,14 +877,10 @@ def mm_job_shell_project_tcl(request: MmJobShellRequest) -> str:
     """Full batch-mode project script: create project, build the XDMA MM BD
     with BRAM staging at the register-contract addresses, synthesize and
     implement with the swizzle hook, verify post-route, emit the bitstream."""
-    preamble = _project_preamble_tcl(
-        request,
-        banner=(
-            "# DAU MM job shell: XDMA (memory-mapped, the board's proven PCIe personality)\n# with BRAM staging at the stream-job contract addresses."
-        ),
-    )
+    bridge = _host_bridge(request.platform)
+    preamble = _project_preamble_tcl(request, banner=bridge.bram_banner, bridge=bridge)
     convert = request.platform.job_clock_mhz is not None
-    job_domain = _job_clock_domain_tcl(request) if convert else ""
+    job_domain = _job_clock_domain_tcl(request, bridge) if convert else ""
     smc_lite_config = "CONFIG.NUM_SI {1} CONFIG.NUM_MI {1} CONFIG.NUM_CLKS {2}" if convert else "CONFIG.NUM_SI {1} CONFIG.NUM_MI {1}"
     top_clk_sink = "" if convert else f" \\\n    [get_bd_pins {request.top_module}_0/s_axi_aclk]"
     top_rst_sink = "" if convert else f" \\\n    [get_bd_pins {request.top_module}_0/s_axi_aresetn]"
@@ -708,7 +892,7 @@ def mm_job_shell_project_tcl(request: MmJobShellRequest) -> str:
         if convert
         else ""
     )
-    axi_bits = request.platform.host_link.xdma_personality.axi_data_bits()
+    axi_bits = request.platform.host_link.axi_data_bits()
     staging = f"""{job_domain}
 set bram_ctrl_in [create_bd_cell -type ip -vlnv xilinx.com:ip:axi_bram_ctrl bram_ctrl_in]
 set_property -dict [list CONFIG.DATA_WIDTH {{64}} CONFIG.SINGLE_PORT_BRAM {{1}}] $bram_ctrl_in
@@ -730,7 +914,7 @@ set dw_in [create_bd_cell -type ip -vlnv xilinx.com:ip:axi_dwidth_converter dw_i
 set_property -dict [list CONFIG.SI_DATA_WIDTH {{{axi_bits}}} CONFIG.MI_DATA_WIDTH {{64}}] $dw_in
 set dw_out [create_bd_cell -type ip -vlnv xilinx.com:ip:axi_dwidth_converter dw_out]
 set_property -dict [list CONFIG.SI_DATA_WIDTH {{{axi_bits}}} CONFIG.MI_DATA_WIDTH {{64}}] $dw_out
-connect_bd_intf_net [get_bd_intf_pins xdma_0/M_AXI] [get_bd_intf_pins smc/S00_AXI]
+connect_bd_intf_net [get_bd_intf_pins {bridge.memory_master}] [get_bd_intf_pins smc/S00_AXI]
 connect_bd_intf_net [get_bd_intf_pins smc/M00_AXI] [get_bd_intf_pins dw_in/S_AXI]
 connect_bd_intf_net [get_bd_intf_pins dw_in/M_AXI] [get_bd_intf_pins bram_ctrl_in/S_AXI]
 connect_bd_intf_net [get_bd_intf_pins smc/M01_AXI] [get_bd_intf_pins dw_out/S_AXI]
@@ -738,22 +922,22 @@ connect_bd_intf_net [get_bd_intf_pins dw_out/M_AXI] [get_bd_intf_pins bram_ctrl_
 
 # the proven shell routes M_AXI_LITE through an interconnect, never directly
 # into a register block; smc_lite mirrors that (pipelined, spec-strict
-# handshakes between the XDMA AXI-Lite master and the module reference)
+# handshakes between the {bridge.name} AXI-Lite master and the module reference)
 set smc_lite [create_bd_cell -type ip -vlnv xilinx.com:ip:smartconnect smc_lite]
 set_property -dict [list {smc_lite_config}] $smc_lite
-connect_bd_intf_net [get_bd_intf_pins xdma_0/M_AXI_LITE] [get_bd_intf_pins smc_lite/S00_AXI]
+connect_bd_intf_net [get_bd_intf_pins {bridge.register_master}] [get_bd_intf_pins smc_lite/S00_AXI]
 connect_bd_intf_net [get_bd_intf_pins smc_lite/M00_AXI] [get_bd_intf_pins {request.top_module}_0/S_AXI]
 
-connect_bd_net [get_bd_pins xdma_0/axi_aclk] \\
+connect_bd_net {bridge.clock} \\
     [get_bd_pins smc/aclk] [get_bd_pins smc_lite/aclk] [get_bd_pins bram_ctrl_in/s_axi_aclk] [get_bd_pins bram_ctrl_out/s_axi_aclk] \\
     [get_bd_pins dw_in/s_axi_aclk] [get_bd_pins dw_out/s_axi_aclk]{top_clk_sink}
-connect_bd_net [get_bd_pins xdma_0/axi_aresetn] \\
+connect_bd_net {bridge.reset} \\
     [get_bd_pins smc/aresetn] [get_bd_pins smc_lite/aresetn] [get_bd_pins bram_ctrl_in/s_axi_aresetn] [get_bd_pins bram_ctrl_out/s_axi_aresetn] \\
     [get_bd_pins dw_in/s_axi_aresetn] [get_bd_pins dw_out/s_axi_aresetn]{top_rst_sink}
 {job_wiring}
-assign_bd_address -offset 0x{request.input_buffer_address:08X} -range 0x{request.input_bram_bytes:08X} -target_address_space [get_bd_addr_spaces xdma_0/M_AXI] [get_bd_addr_segs bram_ctrl_in/S_AXI/*] -force
-assign_bd_address -offset 0x{request.output_buffer_address:08X} -range 0x{request.output_bram_bytes:08X} -target_address_space [get_bd_addr_spaces xdma_0/M_AXI] [get_bd_addr_segs bram_ctrl_out/S_AXI/*] -force
-assign_bd_address -offset 0x{request.register_window_offset:08X} -range 0x00001000 -target_address_space [get_bd_addr_spaces xdma_0/M_AXI_LITE] [get_bd_addr_segs {request.top_module}_0/S_AXI/*] -force
+assign_bd_address -offset 0x{request.input_buffer_address:08X} -range 0x{request.input_bram_bytes:08X} -target_address_space [get_bd_addr_spaces {bridge.memory_space}] [get_bd_addr_segs bram_ctrl_in/S_AXI/*] -force
+assign_bd_address -offset 0x{request.output_buffer_address:08X} -range 0x{request.output_bram_bytes:08X} -target_address_space [get_bd_addr_spaces {bridge.memory_space}] [get_bd_addr_segs bram_ctrl_out/S_AXI/*] -force
+assign_bd_address -offset 0x{request.register_window_offset:08X} -range 0x00001000 -target_address_space [get_bd_addr_spaces {bridge.register_space}] [get_bd_addr_segs {request.top_module}_0/S_AXI/*] -force
 
 """
     return preamble + staging + _build_postamble_tcl(request)
