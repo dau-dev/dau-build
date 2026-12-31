@@ -146,12 +146,33 @@ known-good core byte for byte.
   before it has cores reads).
 - `storage_tiers`, each a `StorageTier` (`name`, `technology`,
   `capacity_bytes`, `access`, `persistent`, `bandwidth_bytes_per_s`,
-  `mig_prj_xml`, `ddr4`, `constraints_xdc`); `platform.memory` selects the active shared
-  tier.
-- `HostLink` (`interface`, `pcie_lanes`, `xdma_personality`,
-  `expected_link_width`, `expected_link_speed_gts`, `dma_knee_bytes`,
+  `mig_prj_xml`, `ddr4`, `processor_port`, `constraints_xdc`); `platform.memory` selects the active shared
+  tier. A shared tier is the memory a shell builds, and what it carries
+  selects the controller: `mig_prj_xml` a 7-series MIG, `ddr4` an UltraScale
+  DDR4 controller, `processor_port` (`ProcessorPort`: `interface`,
+  `clock_pin`, `segment`) the DDR of the processor that is the host link's
+  bridge, reached through that slave port, and a `technology: bram` tier
+  none, because the shell maps its capacity in block RAM.
+- `HostLink` (`interface`, `pcie_lanes`, `xdma_personality`, `jtag_axi`,
+  `processor`, `expected_link_width`, `expected_link_speed_gts`, `dma_knee_bytes`,
   `job_tail_seconds`, `h2c_bytes_per_s`). The last three are measured on the
-  host the board sits in, so a board-on-host option sets them.
+  host the board sits in, so a board-on-host option sets them. What the link
+  carries selects the bridge a shell builds around: `pcie_lanes` and an
+  `xdma_personality` a PCIe XDMA endpoint, and `jtag_axi` (`JtagAxiMasters`:
+  `clock_hz`) two JTAG to AXI masters on the oscillator of a board with no
+  PCIe endpoint, reached over the programming cable. Such a board's
+  constraints place the oscillator on the `board_clk` port and declare the
+  clock. `processor` (`ProcessorSystem`: `vlnv`, `params`, `clock_hz`,
+  `clock_pin`, `reset_pin`, `register_master`, `register_clock_pin`,
+  `register_base`, `external_interfaces`) makes the board's own processor
+  system the bridge and the host: its master port reaches the register
+  aperture at `register_base`, the shell runs from its fabric clock, and
+  the job reaches its DDR through the shared tier's `processor_port`, so a
+  shell on such a board has no memory master of the host's and only the DDR
+  shell applies. `params` are the IP's `CONFIG.*` properties, applied
+  verbatim, and the pin names are data because the vendor's processor IPs
+  name them differently. On such a board the host is the board, so its
+  option states the last three fields.
 - `calibration` (`PlatformCalibration`: `measured_on`, `proven_lane_count`,
   `overlap_batches`, `wide_front_out_width`): the board's measured
   design-point tuning, which pricing reads. A value the board has not
