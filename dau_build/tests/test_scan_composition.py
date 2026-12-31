@@ -546,6 +546,51 @@ def test_load_phase_sim_harness_surfaces_the_register_as_a_port() -> None:
     assert ".cfg_load(load_phase)," in sim
 
 
+_BYPASSED_ALU = CoreInstance(
+    module="dau_row_map_alu",
+    config={"cfg_op": "3'd0", "cfg_dst_field": "2'd1", "cfg_src_a_field": "2'd1", "cfg_src_b_field": "2'd2", "cfg_shift": "5'd0"},
+)
+
+
+def _load_behind_composition() -> ScanComposition:
+    """The q3 shape with two row stages ahead of the membership filter."""
+    plain = _load_phase_composition()
+    (lane,) = plain.lanes
+    return plain.model_copy(update={"lanes": (lane.model_copy(update={"cores": (_BYPASSED_ALU, _BYPASSED_ALU, *lane.cores)}),)})
+
+
+@pytest.mark.parametrize("sim", [False, True])
+def test_a_load_core_behind_row_stages_takes_the_image_past_them(sim: bool) -> None:
+    composition = _load_behind_composition()
+    text = generate_scan_composition_sim_sv(composition) if sim else generate_scan_composition_top_sv(composition, platform_id="PRB1")
+    # while the phase is set the lane's input goes to the load core, the stage
+    # ahead of it holds its output and the first stage sees no row
+    assert (
+        "    wire ahead_ready_0;\n"
+        "    wire load_ready_0;\n"
+        "    assign filt_out_ready_0 = load_phase ? load_ready_0 : ahead_ready_0;\n"
+        "    assign chain1_out_ready_0 = !load_phase && load_ready_0;\n"
+    ) in text
+    first = text.split("dau_row_map_alu chain_0_0 (")[1].split(");")[0]
+    assert "        .input_valid(filt_out_valid_0 && !load_phase),\n        .input_ready(ahead_ready_0),\n" in first
+    second = text.split("dau_row_map_alu chain_0_1 (")[1].split(");")[0]
+    assert "        .input_valid(chain0_out_valid_0),\n        .input_ready(chain0_out_ready_0),\n" in second
+    load = text.split("dau_key_membership_filter chain_0_2 (")[1].split(");")[0]
+    assert (
+        "        .cfg_load(load_phase),\n"
+        "        .cfg_mode(1'b0),\n"
+        "        .cfg_kind(2'd1),\n"
+        "        .input_valid(load_phase ? filt_out_valid_0 : chain1_out_valid_0),\n"
+        "        .input_ready(load_ready_0),\n"
+        "        .input_data(load_phase ? filt_out_data_0 : chain1_out_data_0),\n"
+        "        .input_last(load_phase ? filt_out_last_0 : chain1_out_last_0),\n"
+    ) in load
+
+
+def test_a_load_core_first_in_its_lane_takes_no_bypass() -> None:
+    assert "ahead_ready" not in generate_scan_composition_top_sv(_load_phase_composition(), platform_id="PRB1")
+
+
 def test_load_phase_free_composition_stays_byte_identical() -> None:
     # no load binding -> no register, no decl, no decode (the pinned goldens
     # already prove byte-identity; this pins the register's absence)
@@ -558,8 +603,8 @@ def test_load_phase_shape_rules_mirror_the_walker() -> None:
     membership = CoreInstance(module="dau_key_membership_filter", config={"cfg_load": "load_phase", "cfg_mode": "1'b0", "cfg_kind": "2'd1"})
     plain = Lane(cores=(CoreInstance(module="dau_bar_aggregation", config={"cfg_mode": "2'd0", "cfg_row_count": "64'd0"}),), count_port="bar_count")
     loaded = plain.model_copy(update={"cores": (membership, *plain.cores)})
-    # the reserved symbol anywhere but chain[0].cfg_load is rejected
-    with pytest.raises(ValidationError, match="only a lane's first chain stage"):
+    # the reserved symbol anywhere but a chain stage's cfg_load is rejected
+    with pytest.raises(ValidationError, match="only a lane's chain stage may bind cfg_load"):
         ScanComposition(
             name="bad",
             module_name="dau_bad",
@@ -577,6 +622,11 @@ def test_load_phase_shape_rules_mirror_the_walker() -> None:
     # non-uniform lanes rejected
     with pytest.raises(ValidationError, match="EVERY lane"):
         ScanComposition(name="bad", module_name="dau_bad", lanes=(loaded, plain))
+    # a load core behind a row stage loads past it, and a lane takes one
+    behind = loaded.model_copy(update={"cores": (_BYPASSED_ALU, *loaded.cores)})
+    ScanComposition(name="ok", module_name="dau_ok", lanes=(behind, loaded))
+    with pytest.raises(ValidationError, match="one load core"):
+        ScanComposition(name="bad", module_name="dau_bad", lanes=(behind.model_copy(update={"cores": (membership, *behind.cores)}),))
     # a partition filter would filter the image
     with pytest.raises(ValidationError, match="partition filters"):
         ScanComposition(
@@ -1705,7 +1755,7 @@ def test_a_load_image_passes_a_bypassing_front_to_the_one_lane_that_loads() -> N
     assert "        .cfg_bypass(load_phase),\n" in sv.split("dau_row_unpack")[1].split(");")[0]
     assert "        .cfg_load(load_phase),\n" in sv.split("dau_wide_key_membership_filter")[1].split(");")[0]
 
-    with pytest.raises(ValueError, match=r"at chain\[0\] of EVERY lane"):
+    with pytest.raises(ValueError, match="at a chain stage of EVERY lane"):
         _two_query_membership_composition()
     with pytest.raises(ValueError, match="front unpacker must bind cfg_bypass to 'load_phase'"):
         _two_query_membership_composition(bypass="1'b0", lane_enable=True)
