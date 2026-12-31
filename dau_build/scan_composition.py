@@ -545,12 +545,13 @@ def _validate_composition_shape(composition: ScanComposition) -> None:
 
     # two-phase load shape (the walker mirror of the registry-aware dau-core
     # rules — structural only, the walker carries no registry): the reserved
-    # load_phase binding is legal ONLY on cfg_load at a lane's first chain
-    # stage, uniformly across lanes, with nothing between the reader and the
-    # load cores that would transform the LOAD image. A front unpacker is
-    # such a transform unless it binds cfg_bypass to the same symbol, and a
-    # loadless lane is harmless when the lanes have enables: a LOAD job
-    # enables only the lane it loads
+    # load_phase binding is legal ONLY on cfg_load at one chain stage of a
+    # lane, uniformly across lanes, with nothing between the reader and the
+    # load cores that would transform the LOAD image. The chain stages ahead
+    # of a load core are bypassed while the phase is set (_chain_sv). A front
+    # unpacker is such a transform unless it binds cfg_bypass to the same
+    # symbol, and a loadless lane is harmless when the lanes have enables: a
+    # LOAD job enables only the lane it loads
     def _binds_load(core: CoreInstance | None) -> bool:
         return core is not None and core.config.get("cfg_load") == "load_phase"
 
@@ -563,7 +564,7 @@ def _validate_composition_shape(composition: ScanComposition) -> None:
         for key, value in core.config.items():
             if value == "load_phase" and (key != "cfg_load" or not allowed):
                 raise ScanCompositionError(
-                    f"core {core.module!r} binds {key!r} to the reserved 'load_phase' symbol; only a lane's first chain stage may bind cfg_load"
+                    f"core {core.module!r} binds {key!r} to the reserved 'load_phase' symbol; only a lane's chain stage may bind cfg_load"
                 )
 
     _stray(composition.partitioner, allowed=False)
@@ -581,15 +582,18 @@ def _validate_composition_shape(composition: ScanComposition) -> None:
             continue
         _stray(lane.sink, allowed=False)
         _stray(lane.partition, allowed=False)
-        for index, stage in enumerate(lane.chain):
-            _stray(stage, allowed=index == 0)
-    load_lanes = sum(1 for lane in composition.lanes if not lane.branches and lane.chain and _binds_load(lane.chain[0]))
+        for stage in lane.chain:
+            _stray(stage, allowed=True)
+        loads = [stage.module for stage in lane.chain if _binds_load(stage)]
+        if len(loads) > 1:
+            raise ScanCompositionError(f"a lane takes one load core, not {loads}: the LOAD image is bypassed to the first only")
+    load_lanes = sum(1 for lane in composition.lanes if not lane.branches and any(_binds_load(stage) for stage in lane.chain))
     if not load_lanes and _bypasses_load(composition.front_unpack):
         raise ScanCompositionError("the front unpacker binds cfg_bypass to 'load_phase', but no lane loads an image")
     if load_lanes:
         if load_lanes != len(composition.lanes) and not composition.lane_enable:
             raise ScanCompositionError(
-                f"a two-phase composition must bind cfg_load to 'load_phase' at chain[0] of EVERY lane "
+                f"a two-phase composition must bind cfg_load to 'load_phase' at a chain stage of EVERY lane "
                 f"({load_lanes} of {len(composition.lanes)} lanes do); a loadless lane would misread the LOAD image as rows"
             )
         if composition.partitioner is not None:
@@ -599,7 +603,7 @@ def _validate_composition_shape(composition: ScanComposition) -> None:
                 "a two-phase composition's front unpacker must bind cfg_bypass to 'load_phase': unpacking would re-slice the LOAD image words"
             )
         for lane in composition.lanes:
-            if lane.partition is not None and _binds_load(lane.chain[0] if lane.chain else None):
+            if lane.partition is not None and any(_binds_load(stage) for stage in lane.chain):
                 raise ScanCompositionError(
                     f"a two-phase composition cannot use per-lane partition filters: {lane.partition.module!r} would filter the LOAD image"
                 )
@@ -1434,19 +1438,42 @@ def _lane_chain_sv(composition: ScanComposition, i: int, *, clk: str) -> str:
 
 def _chain_sv(stages: Sequence[CoreInstance], tag: str, *, clk: str, instance: str = "chain") -> str:
     """``stages`` in order, the first reading ``filt_out_*_<tag>``, each
-    instance named ``<instance>_<tag>_<position>``."""
+    instance named ``<instance>_<tag>_<position>``.
+
+    A load core behind other stages takes the LOAD image past them: while
+    ``load_phase`` is set the first stage sees no row, the stage ahead of
+    the load core holds its output, and the load core reads the chain's
+    input; clear, the chain is wired stage to stage."""
     i = tag
+    load = next((j for j, stage in enumerate(stages) if stage.config.get("cfg_load") == "load_phase"), 0)
     parts = []
+    if load:
+        parts.append(
+            f"""    wire ahead_ready_{i};
+    wire load_ready_{i};
+    assign filt_out_ready_{i} = load_phase ? load_ready_{i} : ahead_ready_{i};
+    assign chain{load - 1}_out_ready_{i} = !load_phase && load_ready_{i};
+
+"""
+        )
     for j, stage in enumerate(stages):
         upstream = "filt_out" if j == 0 else f"chain{j - 1}_out"
+        valid, ready, data, last = (f"{upstream}_{signal}_{i}" for signal in ("valid", "ready", "data", "last"))
+        if load and j == 0:
+            valid, ready = f"{valid} && !load_phase", f"ahead_ready_{i}"
+        elif load and j == load:
+            valid = f"load_phase ? filt_out_valid_{i} : {valid}"
+            data = f"load_phase ? filt_out_data_{i} : {data}"
+            last = f"load_phase ? filt_out_last_{i} : {last}"
+            ready = f"load_ready_{i}"
         parts.append(
             f"""    {stage.module}{_core_param_override_sv(stage)} {instance}_{i}_{j} (
         .clk({clk}),
         .rst(lane_rst),
-{_core_config_binds_sv(stage, f"{instance}_{i}_{j}")}        .input_valid({upstream}_valid_{i}),
-        .input_ready({upstream}_ready_{i}),
-        .input_data({upstream}_data_{i}),
-        .input_last({upstream}_last_{i}),
+{_core_config_binds_sv(stage, f"{instance}_{i}_{j}")}        .input_valid({valid}),
+        .input_ready({ready}),
+        .input_data({data}),
+        .input_last({last}),
         .output_valid(chain{j}_out_valid_{i}),
         .output_ready(chain{j}_out_ready_{i}),
         .output_data(chain{j}_out_data_{i}),
