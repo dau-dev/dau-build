@@ -8,8 +8,11 @@ from pydantic import ValidationError
 
 from dau_build.platforms import (
     HostLink,
+    JtagAxiMasters,
     PlaceholderPlatformError,
     PlatformDefinition,
+    ProcessorPort,
+    ProcessorSystem,
     ResourceBudget,
     StorageTier,
     XdmaPersonality,
@@ -308,7 +311,7 @@ def test_storage_tiers_declare_the_full_inventory() -> None:
     assert names == ["bram", "ddr"]
     bram, ddr = platform.storage_tiers
     assert bram.access == "owned" and bram.capacity_bytes == 415 * 4608
-    assert ddr.access == "shared" and ddr.mig_prj_xml == '<Project NoOfControllers="1"></Project>\n'
+    assert ddr.access == "shared" and ddr.mig_reference_clock_hz() == 200_000_000
     # the active memory system a build instantiates is the shared tier
     assert platform.memory is ddr
     assert platform.memory.capacity_bytes == 2147483648
@@ -409,6 +412,73 @@ def test_host_link_measurements_are_validated() -> None:
     for bad in ({"dma_knee_bytes": 0}, {"job_tail_seconds": -1.0}, {"job_tail_seconds": float("inf")}, {"h2c_bytes_per_s": 0}):
         with pytest.raises(ValidationError):
             HostLink(interface="pcie-xdma", pcie_lanes=4, **bad)
+
+
+def test_a_jtag_link_runs_the_job_from_the_board_clock() -> None:
+    """A board with no PCIe endpoint states its oscillator, and that is the
+    clock its job logic inherits. A link carries one bridge, never both."""
+    link = HostLink(interface="jtag-axi", jtag_axi=JtagAxiMasters(clock_hz=100_000_000), h2c_bytes_per_s=20_000)
+    platform = probe_platform(host_link=link)
+    assert platform.effective_job_clock_mhz() == link.axi_clock_mhz() == 100
+    assert platform.model_copy(update={"job_clock_mhz": 50}).effective_job_clock_mhz() == 50
+    assert link.axi_data_bits() == 32
+    assert link.pcie_lanes is None
+    assert PlatformDefinition.model_validate(platform.model_dump()).host_link == link
+    with pytest.raises(ValidationError, match="whole number of MHz"):
+        JtagAxiMasters(clock_hz=33_333_333)
+    with pytest.raises(ValidationError, match="needs pcie_lanes"):
+        HostLink(interface="pcie-xdma")
+    with pytest.raises(ValidationError, match="carries one bridge"):
+        HostLink(interface="jtag-axi", pcie_lanes=4, jtag_axi=JtagAxiMasters(clock_hz=100_000_000))
+
+
+def _processor(**overrides: Any) -> ProcessorSystem:
+    fields: dict[str, Any] = {
+        "vlnv": "example.com:ip:soc_ps",
+        "params": {"FABRIC_CLK0_MHZ": "100"},
+        "clock_hz": 100_000_000,
+        "clock_pin": "fabric_clk0",
+        "reset_pin": "fabric_resetn0",
+        "register_master": "M_AXI_REG",
+        "register_clock_pin": "m_axi_reg_aclk",
+        "register_base": 0x4000_0000,
+    }
+    return ProcessorSystem(**{**fields, **overrides})
+
+
+def test_a_processor_link_runs_the_job_from_its_fabric_clock() -> None:
+    """A board whose own processor is the host states the processor's
+    configuration, and its fabric clock is the clock the job inherits. The
+    processor is one bridge among three, never two at once."""
+    link = HostLink(interface="processor", processor=_processor())
+    platform = probe_platform(host_link=link)
+    assert platform.effective_job_clock_mhz() == link.axi_clock_mhz() == 100
+    assert link.pcie_lanes is None
+    assert PlatformDefinition.model_validate(platform.model_dump()).host_link == link
+    assert link.processor is not None and link.processor.to_tcl_config() == "    CONFIG.FABRIC_CLK0_MHZ {100}"
+    with pytest.raises(ValidationError, match="whole number of MHz"):
+        _processor(clock_hz=33_333_333)
+    with pytest.raises(ValidationError, match="needs its CONFIG parameters"):
+        _processor(params={})
+    with pytest.raises(ValidationError, match="carries one bridge"):
+        HostLink(interface="processor", pcie_lanes=4, processor=_processor())
+    with pytest.raises(ValidationError, match="carries one bridge"):
+        HostLink(interface="processor", jtag_axi=JtagAxiMasters(clock_hz=100_000_000), processor=_processor())
+
+
+def test_a_processor_port_is_a_tier_s_one_controller() -> None:
+    port = ProcessorPort(interface="S_AXI_MEM", clock_pin="s_axi_mem_aclk", segment="S_AXI_MEM/DDR_LOW")
+    tier = StorageTier(name="ps-ddr", technology="ddr", capacity_bytes=1 << 29, access="shared", processor_port=port)
+    assert tier.processor_port == port
+    with pytest.raises(ValidationError, match="carries a mig_prj_xml and a processor_port"):
+        tier.model_validate({**tier.model_dump(), "mig_prj_xml": "<InputClkFreq>200</InputClkFreq>"})
+
+
+def test_a_mig_tier_states_its_reference_clock() -> None:
+    tier = StorageTier(name="ddr", technology="ddr", capacity_bytes=1 << 30, access="shared", mig_prj_xml="<InputClkFreq>166.666</InputClkFreq>")
+    assert tier.mig_reference_clock_hz() == 166_666_000
+    with pytest.raises(ValueError, match="InputClkFreq"):
+        tier.model_copy(update={"mig_prj_xml": "<Project/>"}).mig_reference_clock_hz()
 
 
 def test_the_example_platform_states_the_facts_a_sizing_model_reads() -> None:
