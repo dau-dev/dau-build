@@ -1,6 +1,6 @@
 from importlib import import_module
 
-__version__ = "0.30.1"
+__version__ = "0.30.2"
 
 _SVPARSER_EXPORTS = frozenset(
     {
